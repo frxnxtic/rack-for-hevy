@@ -19,7 +19,15 @@ export default defineConfig({
                 compatibilityDate: "2026-12-01",
                 compatibilityFlags: ["nodejs_compat"],
                 d1Databases: ["DB"],
-                bindings: { TEST_MIGRATIONS: migrations },
+                bindings: {
+                  TEST_MIGRATIONS: migrations,
+                  // Fake values for tests only; never real secrets.
+                  HEVY_CLIENT_ID: "test-client-id",
+                  HEVY_CLIENT_SECRET: "test-client-secret",
+                  TOKEN_KEY: "nREDvLGTc272nauDU66YLju9byzbeRWuze9j7ffIEHA=",
+                  SESSION_KEY: "d9Sg8BDK9NAWR0ht+lQzlEzFElkxET9hxvswWJJ+tPQ=",
+                  APP_URL: "https://rack.test",
+                },
                 serviceBindings: {},
               },
             };

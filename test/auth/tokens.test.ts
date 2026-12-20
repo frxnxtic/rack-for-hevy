@@ -1,0 +1,109 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { env } from "cloudflare:test";
+import { decrypt } from "../../src/auth/crypto";
+import { getAccessToken, RevokedError } from "../../src/auth/tokens";
+import { json, seedUser, stubFetch } from "../helpers";
+
+let restore: (() => void) | undefined;
+afterEach(() => restore?.());
+
+const tokenCalls = (calls: { url: string; body: string }[]) => calls.filter((c) => c.url === "https://hevy.com/api/token");
+
+describe("getAccessToken", () => {
+  it("returns the stored token without network when it is fresh", async () => {
+    const uid = await seedUser({ access: "fresh-access", expiresAt: Date.now() + 600_000 });
+    const s = stubFetch(() => json({}, 500));
+    restore = s.restore;
+    expect(await getAccessToken(env, uid)).toBe("fresh-access");
+    expect(s.calls).toHaveLength(0);
+  });
+
+  it("refreshes when < 60 s remain, saving the new refresh token encrypted", async () => {
+    const uid = await seedUser({ expiresAt: Date.now() + 30_000, refresh: "r-old" });
+    const s = stubFetch(() => json({ access_token: "a-new", refresh_token: "r-new", expires_in: 3600 }));
+    restore = s.restore;
+    expect(await getAccessToken(env, uid)).toBe("a-new");
+    const form = new URLSearchParams(tokenCalls(s.calls)[0]!.body);
+    expect(form.get("grant_type")).toBe("refresh_token");
+    expect(form.get("refresh_token")).toBe("r-old");
+    expect(form.get("client_id")).toBe("test-client-id");
+    expect(form.get("client_secret")).toBe("test-client-secret");
+    const row = await env.DB.prepare("SELECT * FROM users WHERE hevy_user_id = ?").bind(uid).first<any>();
+    expect(await decrypt(row.refresh_enc, env.TOKEN_KEY)).toBe("r-new");
+    expect(await decrypt(row.access_enc, env.TOKEN_KEY)).toBe("a-new");
+    expect(row.refresh_enc).not.toContain("r-new");
+    expect(row.refresh_lock_until).toBeNull();
+    expect(row.access_expires_at).toBeGreaterThan(Date.now() + 3_000_000);
+  });
+
+  it("two parallel callers with an expired token cause exactly one refresh", async () => {
+    const uid = await seedUser({});
+    const s = stubFetch(async () => {
+      await new Promise((r) => setTimeout(r, 100));
+      return json({ access_token: "a-new", refresh_token: "r-new", expires_in: 3600 });
+    });
+    restore = s.restore;
+    const [a, b] = await Promise.all([getAccessToken(env, uid), getAccessToken(env, uid)]);
+    expect(a).toBe("a-new");
+    expect(b).toBe("a-new");
+    expect(tokenCalls(s.calls)).toHaveLength(1);
+  });
+
+  it("a loser waits for a lease held by someone else and picks up the new token", async () => {
+    const uid = await seedUser({ lockUntil: Date.now() + 15_000 });
+    const s = stubFetch(() => json({}, 500));
+    restore = s.restore;
+    setTimeout(async () => {
+      const { encrypt } = await import("../../src/auth/crypto");
+      await env.DB.prepare(
+        "UPDATE users SET access_enc = ?, access_expires_at = ?, refresh_lock_until = NULL WHERE hevy_user_id = ?",
+      )
+        .bind(await encrypt("a-by-other", env.TOKEN_KEY), Date.now() + 3_600_000, uid)
+        .run();
+    }, 450);
+    expect(await getAccessToken(env, uid)).toBe("a-by-other");
+    expect(tokenCalls(s.calls)).toHaveLength(0);
+  });
+
+  it("takes over an expired lease", async () => {
+    const uid = await seedUser({ lockUntil: Date.now() - 1 });
+    const s = stubFetch(() => json({ access_token: "a2", refresh_token: "r2", expires_in: 3600 }));
+    restore = s.restore;
+    expect(await getAccessToken(env, uid)).toBe("a2");
+  });
+
+  for (const status of [400, 401]) {
+    it(`refresh rejected with ${status} deletes the user's rows and throws RevokedError`, async () => {
+      const uid = await seedUser({});
+      await env.DB.batch([
+        env.DB.prepare("INSERT INTO sessions (id, hevy_user_id, expires_at) VALUES ('s1', ?, 1)").bind(uid),
+        env.DB.prepare("INSERT INTO equipment (id, hevy_user_id, name, spec_json) VALUES ('e1', ?, 'x', '{}')").bind(uid),
+        env.DB.prepare("INSERT INTO exercise_equipment VALUES (?, 't', 'e1')").bind(uid),
+        env.DB.prepare("INSERT INTO managed_routines VALUES (?, 'r', 1, NULL)").bind(uid),
+        env.DB.prepare("INSERT INTO progress_state VALUES (?, 'r', 0, 't', 1, 2, 0, 0)").bind(uid),
+        env.DB.prepare("INSERT INTO events VALUES ('w', ?, 'done', 0, 1)").bind(uid),
+        env.DB.prepare("INSERT INTO changes VALUES ('c', ?, 'r', 'w', 1, '[]', NULL)").bind(uid),
+      ]);
+      const s = stubFetch(() => json({ error: "invalid_grant" }, status));
+      restore = s.restore;
+      await expect(getAccessToken(env, uid)).rejects.toBeInstanceOf(RevokedError);
+      for (const t of ["users", "sessions", "equipment", "exercise_equipment", "managed_routines", "progress_state", "events", "changes"]) {
+        const r = await env.DB.prepare(`SELECT COUNT(*) AS n FROM ${t} WHERE hevy_user_id = ?`).bind(uid).first<{ n: number }>();
+        expect(r!.n, t).toBe(0);
+      }
+    });
+  }
+
+  it("throws RevokedError for an unknown user", async () => {
+    await expect(getAccessToken(env, "nobody")).rejects.toBeInstanceOf(RevokedError);
+  });
+
+  it("a transient refresh failure (500) keeps the user and releases the lease", async () => {
+    const uid = await seedUser({});
+    const s = stubFetch(() => json({}, 500));
+    restore = s.restore;
+    await expect(getAccessToken(env, uid)).rejects.not.toBeInstanceOf(RevokedError);
+    const row = await env.DB.prepare("SELECT refresh_lock_until FROM users WHERE hevy_user_id = ?").bind(uid).first<any>();
+    expect(row.refresh_lock_until).toBeNull();
+  });
+});
