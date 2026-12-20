@@ -57,7 +57,7 @@ export function mockApi(): Plugin {
         const url = new URL(req.url, "http://x");
         await new Promise((r) => setTimeout(r, 350));
         if (url.pathname === "/oauth/start") { res.statusCode = 302; res.setHeader("location", "/app/welcome"); return res.end(); }
-        if (url.pathname === "/api/me") return send(200, { username: "denys", weightUnit: "kg" });
+        if (url.pathname === "/api/me") return send(200, { username: "lifter", weightUnit: "kg" });
         if (url.pathname === "/api/welcome") {
           if (url.searchParams.has("reset")) reads = 0;
           if (reads < 2) { reads++; return send(200, { status: "reading", done: reads * 20, total: 45 }); }

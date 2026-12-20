@@ -3,3 +3,6 @@ node_modules
 .wrangler
 dist
 .claude/
+.superpowers/
+.impeccable/
+prototype/
