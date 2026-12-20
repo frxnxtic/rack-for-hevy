@@ -2,7 +2,7 @@ import type { Env } from "../env";
 import { randomToken } from "../auth/crypto";
 import { db } from "./dbCall";
 
-export const ROUTINE_LEASE_MS = 30_000;
+export const ROUTINE_LEASE_MS = 120_000;
 
 /** Another job (webhook processing or undo) holds the routine: transient, try again. */
 export class LeaseBusyError extends Error {
@@ -21,7 +21,7 @@ export class RoutineGoneError extends Error {
 }
 
 /**
- * Runs `fn` while holding the routine's lease (conditional UPDATE, 30 s). The lease is
+ * Runs `fn` while holding the routine's lease (conditional UPDATE, 120 s). The lease is
  * released only if still owned by this call; if the release fails it simply expires.
  */
 export async function withRoutineLease<T>(env: Env, userId: string, routineId: string, fn: () => Promise<T>): Promise<T> {

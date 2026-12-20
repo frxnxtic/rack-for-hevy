@@ -8,7 +8,7 @@ import { currentRackNote, routineShows } from "../core/routineMatch";
 import { progress, type ProgressState } from "../core/progression";
 import { explain } from "../core/explain";
 import { DbError, db } from "../db/dbCall";
-import { LeaseBusyError, withRoutineLease } from "../db/lease";
+import { LeaseBusyError, RoutineGoneError, withRoutineLease } from "../db/lease";
 import {
   advanceLastWorkoutStart,
   claimEvent,
@@ -74,7 +74,10 @@ export async function processWorkout(env: Env, userId: string, workoutId: string
 async function settleFailure(env: Env, userId: string, workoutId: string, e: unknown): Promise<void> {
   if (e instanceof RevokedError) return; // the user's rows are already gone
   try {
-    if (isTransient(e)) {
+    if (e instanceof RoutineGoneError) {
+      // The routine was switched off or removed meanwhile: nothing to do, not a failure.
+      await finishEvent(env, userId, workoutId, "skipped");
+    } else if (isTransient(e)) {
       await retryEvent(env, userId, workoutId);
     } else {
       // Name only: messages of foreign errors could carry response data.
