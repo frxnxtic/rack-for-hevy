@@ -1,0 +1,145 @@
+import type {
+  HevyExerciseNote,
+  HevyRoutine,
+  HevyRoutineExercise,
+  HevyRoutineSet,
+  HevyWorkout,
+  PutRoutineBody,
+} from "../hevy/types";
+import type { EquipmentSpec } from "./equipment";
+import { DEFAULT_RULE, type ExercisePlan, type PerformedSet, type ProgressState, type Reason, type RepRange, type SetTarget } from "./progression";
+import { gramsToKg, kgToGrams, type Grams } from "./weight";
+
+export const RACK_PREFIX = "Rack · ";
+
+export type ExerciseChange = {
+  /** Index of the exercise in routine.exercises. */
+  position: number;
+  templateId: string;
+  title: string;
+  reason: Reason;
+  before: { weightGrams: Grams; range: RepRange; rackNote: string | null };
+  after: { weightGrams: Grams; range: RepRange; rackNote: string | null };
+  /** Per working set target reps after the change. */
+  targets: number[];
+  stateBefore: ProgressState;
+  stateAfter: ProgressState;
+};
+
+const isWorking = (type: string): boolean => type === "normal" || type === "failure";
+
+/** Weight of most sets; ties go to the heavier. */
+function majorityWeight(weights: Grams[]): Grams {
+  const counts = new Map<Grams, number>();
+  for (const w of weights) counts.set(w, (counts.get(w) ?? 0) + 1);
+  let best = weights[0];
+  let bestCount = 0;
+  for (const [w, c] of counts) {
+    if (c > bestCount || (c === bestCount && w > best)) {
+      best = w;
+      bestCount = c;
+    }
+  }
+  return best;
+}
+
+/** Plan from a routine exercise; null without working sets that carry a weight and a rep_range. */
+export function planFromRoutineExercise(
+  ex: HevyRoutineExercise,
+  base: RepRange | null,
+  equipment: EquipmentSpec,
+): ExercisePlan | null {
+  const working = ex.sets.filter((s) => isWorking(s.type));
+  if (working.length === 0) return null;
+  const weights = working.filter((s) => s.weight_kg !== null).map((s) => kgToGrams(s.weight_kg as number));
+  if (weights.length === 0) return null;
+  const sets: SetTarget[] = [];
+  for (const s of working) {
+    const start = s.rep_range?.start;
+    const end = s.rep_range?.end;
+    if (start == null || end == null) return null;
+    const range = { lower: start, upper: end };
+    const reps = s.reps ?? range.lower;
+    sets.push({ range, target: Math.min(Math.max(reps, range.lower), range.upper) });
+  }
+  return {
+    workingWeight: majorityWeight(weights),
+    sets,
+    baseRange: base ? { ...base } : { ...sets[0].range },
+    equipment,
+    rule: { ...DEFAULT_RULE },
+  };
+}
+
+/**
+ * Sets the user performed for the exercise at routine position `position`.
+ * The k-th routine occurrence of a template maps to the k-th workout occurrence.
+ */
+export function performedFor(
+  workout: HevyWorkout,
+  position: number,
+  templateId: string,
+  routine: HevyRoutine,
+): { sets: PerformedSet[]; allWorkingSetsLogged: boolean } {
+  let k = 0;
+  for (let i = 0; i < position && i < routine.exercises.length; i++) {
+    if (routine.exercises[i].exercise_template_id === templateId) k++;
+  }
+  const wex = workout.exercises.filter((e) => e.exercise_template_id === templateId)[k];
+  if (!wex) return { sets: [], allWorkingSetsLogged: false };
+  // A set without reps is unfinished and does not count as logged.
+  const sets: PerformedSet[] = wex.sets
+    .filter((s) => s.reps !== null)
+    .map((s) => ({
+      weight: s.weight_kg === null ? 0 : kgToGrams(s.weight_kg),
+      reps: s.reps as number,
+      working: isWorking(s.type),
+    }));
+  const planned = routine.exercises[position]?.sets.filter((s) => isWorking(s.type)).length ?? 0;
+  const done = sets.filter((s) => s.working).length;
+  return { sets, allWorkingSetsLogged: done >= planned };
+}
+
+/** Foreign notes keep their order; any Rack note is replaced by `rackNote` at the end. */
+export function mergeNotes(existing: HevyExerciseNote[], rackNote: string | null): { content: string }[] {
+  const out = existing.filter((n) => !n.content.startsWith(RACK_PREFIX)).map((n) => ({ content: n.content }));
+  if (rackNote !== null) out.push({ content: rackNote });
+  return out;
+}
+
+function putSet(s: HevyRoutineSet, change: ExerciseChange | undefined) {
+  const touched = change !== undefined && isWorking(s.type);
+  return {
+    type: s.type,
+    weight_kg: touched ? gramsToKg(change.after.weightGrams) : s.weight_kg,
+    reps: s.reps,
+    distance_meters: s.distance_meters,
+    duration_seconds: s.duration_seconds,
+    custom_metric: s.custom_metric,
+    rep_range: touched ? { start: change.after.range.lower, end: change.after.range.upper } : s.rep_range,
+  };
+}
+
+/** Copies the whole routine into a PUT body, changing only weight, rep_range and the Rack note of changed exercises. */
+export function applyChanges(routine: HevyRoutine, changes: ExerciseChange[]): PutRoutineBody {
+  const byPosition = new Map(changes.map((c) => [c.position, c]));
+  return {
+    routine: {
+      title: routine.title,
+      folder_id: routine.folder_id,
+      notes: routine.notes ?? null,
+      exercises: routine.exercises.map((ex, i) => {
+        const change = byPosition.get(i);
+        return {
+          exercise_template_id: ex.exercise_template_id,
+          superset_id: ex.superset_id,
+          rest_seconds: ex.rest_seconds,
+          pinned_notes: change
+            ? mergeNotes(ex.pinned_notes ?? [], change.after.rackNote)
+            : (ex.pinned_notes ?? []).map((n) => ({ content: n.content })),
+          sets: ex.sets.map((s) => putSet(s, change)),
+        };
+      }),
+    },
+  };
+}
