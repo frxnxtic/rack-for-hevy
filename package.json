@@ -16,8 +16,8 @@
   },
   "keywords": [],
   "author": "",
-  "license": "ISC",
-  "description": "",
+  "license": "MIT",
+  "description": "Automatic progression for Hevy routines on the weights your gym actually has.",
   "dependencies": {
     "@fontsource-variable/archivo": "^5.3.1",
     "hono": "^5.0.3",
