@@ -131,7 +131,8 @@ export type PutRoutineBody = {
   routine: {
     title: string;
     folder_id: number | null;
-    notes: string | null;
+    /** Only present when the source routine carried it (GET omits it; sending null would wipe it). */
+    notes?: string | null;
     exercises: PutRoutineExercise[];
   };
 };

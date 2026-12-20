@@ -81,6 +81,9 @@ export function performedFor(
   templateId: string,
   routine: HevyRoutine,
 ): { sets: PerformedSet[]; allWorkingSetsLogged: boolean } {
+  if (routine.exercises[position]?.exercise_template_id !== templateId) {
+    return { sets: [], allWorkingSetsLogged: false };
+  }
   let k = 0;
   for (let i = 0; i < position && i < routine.exercises.length; i++) {
     if (routine.exercises[i].exercise_template_id === templateId) k++;
@@ -103,31 +106,43 @@ export function performedFor(
 /** Foreign notes keep their order; any Rack note is replaced by `rackNote` at the end. */
 export function mergeNotes(existing: HevyExerciseNote[], rackNote: string | null): { content: string }[] {
   const out = existing.filter((n) => !n.content.startsWith(RACK_PREFIX)).map((n) => ({ content: n.content }));
-  if (rackNote !== null) out.push({ content: rackNote });
+  if (rackNote !== null && rackNote !== "") out.push({ content: rackNote });
   return out;
 }
 
 function putSet(s: HevyRoutineSet, change: ExerciseChange | undefined) {
-  const touched = change !== undefined && isWorking(s.type);
+  // Rewrite only working sets that sat on the old weight / old range; others stay as they were.
+  const working = change !== undefined && isWorking(s.type);
+  const newWeight = working && s.weight_kg !== null && kgToGrams(s.weight_kg) === change.before.weightGrams;
+  const newRange =
+    working &&
+    s.rep_range?.start === change.before.range.lower &&
+    s.rep_range?.end === change.before.range.upper;
   return {
     type: s.type,
-    weight_kg: touched ? gramsToKg(change.after.weightGrams) : s.weight_kg,
+    weight_kg: newWeight ? gramsToKg(change.after.weightGrams) : s.weight_kg,
     reps: s.reps,
     distance_meters: s.distance_meters,
     duration_seconds: s.duration_seconds,
     custom_metric: s.custom_metric,
-    rep_range: touched ? { start: change.after.range.lower, end: change.after.range.upper } : s.rep_range,
+    rep_range: newRange ? { start: change.after.range.lower, end: change.after.range.upper } : s.rep_range,
   };
+}
+
+/** Existing notes; falls back to the deprecated joined `notes` string when pinned_notes is absent. */
+function existingNotes(ex: HevyRoutineExercise): HevyExerciseNote[] {
+  if (ex.pinned_notes) return ex.pinned_notes;
+  if (ex.notes) return [{ id: "", content: ex.notes, created_at: "" }];
+  return [];
 }
 
 /** Copies the whole routine into a PUT body, changing only weight, rep_range and the Rack note of changed exercises. */
 export function applyChanges(routine: HevyRoutine, changes: ExerciseChange[]): PutRoutineBody {
   const byPosition = new Map(changes.map((c) => [c.position, c]));
-  return {
+  const body: PutRoutineBody = {
     routine: {
       title: routine.title,
       folder_id: routine.folder_id,
-      notes: routine.notes ?? null,
       exercises: routine.exercises.map((ex, i) => {
         const change = byPosition.get(i);
         return {
@@ -135,11 +150,13 @@ export function applyChanges(routine: HevyRoutine, changes: ExerciseChange[]): P
           superset_id: ex.superset_id,
           rest_seconds: ex.rest_seconds,
           pinned_notes: change
-            ? mergeNotes(ex.pinned_notes ?? [], change.after.rackNote)
-            : (ex.pinned_notes ?? []).map((n) => ({ content: n.content })),
+            ? mergeNotes(existingNotes(ex), change.after.rackNote)
+            : existingNotes(ex).map((n) => ({ content: n.content })),
           sets: ex.sets.map((s) => putSet(s, change)),
         };
       }),
     },
   };
+  if ("notes" in routine) body.routine.notes = routine.notes ?? null;
+  return body;
 }

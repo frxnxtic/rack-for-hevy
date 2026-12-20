@@ -24,7 +24,7 @@ function change(position: number, over: Partial<ExerciseChange> & { afterWeight?
     templateId: ex.exercise_template_id,
     title: ex.title,
     reason: { kind: "increaseWeight", from: kgToGrams(60), to: kgToGrams(66) },
-    before: { weightGrams: kgToGrams(60), range: { lower: 8, upper: 12 }, rackNote: null },
+    before: { weightGrams: kgToGrams(ex.sets.find((x) => x.type === "normal")!.weight_kg as number), range: { lower: 8, upper: 12 }, rackNote: null },
     after: { weightGrams: over.afterWeight ?? kgToGrams(66), range: { lower: 8, upper: 12 }, rackNote: "Rack · 66 kg next: 3×12 closed at 60 kg." },
     targets: [8, 8, 8],
     stateBefore: { missStreak: 0, rangeExtended: false },
@@ -72,6 +72,47 @@ describe("applyChanges", () => {
     expect(body.routine.exercises[3].sets.map((s) => s.weight_kg)).toEqual([66, 10]);
   });
 
+  it("omits routine notes when the source has none, keeps them when present", () => {
+    const r = clone(routine);
+    delete r.notes;
+    expect("notes" in applyChanges(r, []).routine).toBe(false);
+    expect(applyChanges(routine, []).routine.notes).toBe("Keep it strict");
+  });
+
+  it("rewrites only working sets on the old weight (top set + back-offs)", () => {
+    const r = clone(routine);
+    r.exercises[0].sets[0].weight_kg = 60;
+    const c = change(0, { afterWeight: kgToGrams(59) });
+    c.before.weightGrams = kgToGrams(52);
+    const body = applyChanges(r, [c]);
+    expect(body.routine.exercises[0].sets.map((s) => s.weight_kg)).toEqual([60, 59, 59]);
+  });
+
+  it("rewrites rep_range only on sets matching the old range", () => {
+    const r = clone(routine);
+    r.exercises[0].sets[2].rep_range = { start: 5, end: 6 };
+    const c = change(0);
+    c.before.weightGrams = kgToGrams(52);
+    const body = applyChanges(r, [c]);
+    expect(body.routine.exercises[0].sets.map((s) => s.rep_range)).toEqual([
+      { start: 8, end: 12 },
+      { start: 8, end: 12 },
+      { start: 5, end: 6 },
+    ]);
+  });
+
+  it("falls back to the deprecated notes string when pinned_notes is missing", () => {
+    const r = clone(routine) as unknown as { exercises: Record<string, unknown>[] };
+    delete r.exercises[0].pinned_notes;
+    r.exercises[0].notes = "Old style note";
+    const asRoutine = r as unknown as HevyRoutine;
+    expect(applyChanges(asRoutine, []).routine.exercises[0].pinned_notes).toEqual([{ content: "Old style note" }]);
+    const merged = applyChanges(asRoutine, [change(0)]).routine.exercises[0].pinned_notes;
+    expect(merged).toEqual([{ content: "Old style note" }, { content: "Rack · 66 kg next: 3×12 closed at 60 kg." }]);
+    delete r.exercises[0].notes;
+    expect(applyChanges(asRoutine, []).routine.exercises[0].pinned_notes).toEqual([]);
+  });
+
   it("does not mutate the input routine", () => {
     const copy = clone(routine);
     applyChanges(routine, [change(1)]);
@@ -94,6 +135,9 @@ describe("mergeNotes", () => {
   });
   it("drops the Rack note when null", () => {
     expect(mergeNotes(notes, null)).toEqual([{ content: "Pause at the chest" }]);
+  });
+  it("treats an empty rack note like null", () => {
+    expect(mergeNotes(notes, "")).toEqual([{ content: "Pause at the chest" }]);
   });
   it("keeps order when the Rack note was first", () => {
     const n = [{ id: "a", content: "Rack · old", created_at: "" }, { id: "b", content: "mine", created_at: "" }, { id: "c", content: "also", created_at: "" }];
@@ -156,6 +200,11 @@ describe("performedFor", () => {
     const r = performedFor(w, 0, "TPL-LAT", routine);
     expect(r.sets).toHaveLength(2);
     expect(r.allWorkingSetsLogged).toBe(false);
+  });
+  it("returns nothing for an out-of-range position or template mismatch", () => {
+    const empty = { sets: [], allWorkingSetsLogged: false };
+    expect(performedFor(workout, 9, "TPL-ROW", routine)).toEqual(empty);
+    expect(performedFor(workout, 0, "TPL-ROW", routine)).toEqual(empty);
   });
   it("returns nothing when the exercise is absent", () => {
     const w = clone(workout);
