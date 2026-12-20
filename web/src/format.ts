@@ -30,7 +30,8 @@ export function headline(c: ExerciseChange, unit: Unit): { from: string; to: str
   return null;
 }
 
-export function shortDate(iso: string): string {
-  const d = new Date(iso);
+/** ISO string (Hevy times) or epoch milliseconds (Rack's own times). */
+export function shortDate(when: string | number): string {
+  const d = new Date(when);
   return d.toLocaleDateString("en", { weekday: "short", month: "short", day: "numeric" });
 }

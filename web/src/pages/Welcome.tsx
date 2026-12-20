@@ -23,6 +23,13 @@ function Reading({ done, total }: { done: number; total: number }) {
   );
 }
 
+/** Why a routine is not on yet, for the done screen. */
+const ISSUE: Record<string, string> = {
+  retry: "Hevy or Rack was busy, so nothing was written yet. Try again, or Rack picks it up with your next workout.",
+  failed: "Rack couldn't update this routine in Hevy. Try again; if it keeps failing, check the routine in Hevy.",
+  skipped: "This routine was removed in Hevy or switched off meanwhile, so Rack left it alone.",
+};
+
 const WHY: Record<string, string> = {
   noEquipment: "No equipment yet — pick one in My gym.",
   noRange: "No rep range in the routine.",
@@ -125,21 +132,23 @@ export function Welcome() {
   const ready = data?.status === "ready" ? (data as Ready) : null;
   const chosen = useMemo(() => (ready ? ready.routines.filter((r) => enabled[r.id]).map((r) => r.id) : []), [ready, enabled]);
 
+  /** Runs Turn on until every chosen routine has a final answer (or rounds run out). Failed ones are asked again. */
   const turnOn = async () => {
     if (!ready) return;
     setBusy(true);
     setError(null);
     const defaultRangeFor = chosen.flatMap((id) => [...(ranges[id] ?? [])].map((position) => ({ routineId: id, position })));
-    const final = new Map<string, TurnOnResult>();
+    const latest = new Map<string, TurnOnResult>((results ?? []).map((r) => [r.routineId, r]));
+    const isFinal = (r?: TurnOnResult) => !!r && r.status !== "retry" && r.status !== "failed";
     try {
       for (let round = 0; round < 12; round++) {
-        const { results } = await api.turnOn({ routineIds: chosen, defaultRangeFor, settled: [...final.keys()] });
-        for (const r of results) if (r.status !== "retry") final.set(r.routineId, r);
-        setResults([...final.values()]);
-        if (results.every((r) => r.status !== "retry")) break;
-        if (results.every((r) => r.status === "retry")) await new Promise((ok) => setTimeout(ok, 1500));
+        const settled = chosen.filter((id) => isFinal(latest.get(id)));
+        const { results: got } = await api.turnOn({ routineIds: chosen, defaultRangeFor, settled });
+        for (const r of got) latest.set(r.routineId, r);
+        setResults(chosen.flatMap((id) => (latest.has(id) ? [latest.get(id)!] : [])));
+        if (got.every((r) => r.status !== "retry")) break;
+        if (got.every((r) => r.status === "retry")) await new Promise((ok) => setTimeout(ok, 1500));
       }
-      if (final.size < chosen.length) setError("Some routines are still busy in Hevy. Rack will pick them up with your next workout, or tap Turn on again.");
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -149,19 +158,36 @@ export function Welcome() {
 
   if (results && !busy && !error) {
     const applied = results.filter((r) => r.status === "applied");
+    const issues = results.filter((r) => r.status === "retry" || r.status === "failed" || r.status === "skipped");
+    const fine = results.length - issues.length;
+    const canRetry = issues.some((r) => r.status === "retry" || r.status === "failed");
     return (
       <div class="page">
         <header class="appbar"><Brand /></header>
         <main class="stack done-screen" style={{ "--gap": "20px" }}>
-          <TickTrack progress={1} size={160} marker={0} label="Rack is on" />
-          <h1>Rack is on.</h1>
-          <p class="muted">
-            {applied.length > 0
-              ? `${applied.length} routine${applied.length === 1 ? "" : "s"} updated in Hevy. Open Hevy to see the new weights and the Rack note on each exercise.`
-              : "Your routines are set. The next workout you save in Hevy updates them."}
-          </p>
-          <p class="muted">Try it: save a workout from one of these routines in Hevy. The change shows up here within seconds, with an Undo.</p>
-          <button class="btn block" onClick={() => navigate("/app")}>See changes</button>
+          <TickTrack progress={results.length ? fine / results.length : 1} size={160} marker={0} label={issues.length ? `Rack is on for ${fine} of ${results.length}` : "Rack is on"} />
+          <h1>{issues.length === 0 ? "Rack is on." : fine > 0 ? `Rack is on for ${fine} of ${results.length} routines.` : "Rack couldn't turn on yet."}</h1>
+          {fine > 0 && (
+            <p class="muted">
+              {applied.length > 0
+                ? `${applied.length} routine${applied.length === 1 ? "" : "s"} updated in Hevy. Open Hevy to see the new weights and the Rack note on each exercise.`
+                : "Your routines are set. The next workout you save in Hevy updates them."}
+            </p>
+          )}
+          {issues.length > 0 && (
+            <div class="notice error" role="alert">
+              <ul role="list" class="stack" style={{ "--gap": "8px" }}>
+                {issues.map((r) => (
+                  <li key={r.routineId}>
+                    <strong>{r.title}</strong>: {ISSUE[r.status]}
+                  </li>
+                ))}
+              </ul>
+              {canRetry && <button class="btn block" style={{ marginTop: "12px" }} onClick={turnOn}>Try again</button>}
+            </div>
+          )}
+          {fine > 0 && <p class="muted">Try it: save a workout from one of these routines in Hevy. The change shows up here within seconds, with an Undo.</p>}
+          <button class={issues.length ? "btn ghost block" : "btn block"} onClick={() => navigate("/app")}>See changes</button>
         </main>
         <Footer />
       </div>

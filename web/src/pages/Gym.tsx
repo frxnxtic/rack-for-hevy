@@ -38,9 +38,11 @@ function toDraft(item: GymItem | null, unit: Unit): Draft {
 
 class FormError extends Error {}
 
-function num(s: string, what: string): number {
+function num(s: string, what: string, allowZero = false): number {
   const v = Number(s.replace(",", ".").trim());
-  if (!s.trim() || !Number.isFinite(v) || v <= 0) throw new FormError(`${what}: enter a number above 0.`);
+  if (!s.trim() || !Number.isFinite(v) || v < 0 || (v === 0 && !allowZero)) {
+    throw new FormError(allowZero ? `${what}: enter 0 or more.` : `${what}: enter a number above 0.`);
+  }
   return v;
 }
 
@@ -66,7 +68,7 @@ function toSpec(d: Draft, unit: Unit): EquipmentSpec {
     case "fixed": return { kind: { type: "fixed", weights: weights(d.weights, unit) } };
     case "bodyweight": return { kind: { type: "bodyweight", addOns: weights(d.weights, unit, true) } };
     case "barbell": return { kind: { type: "barbell", bar: fromUnit(num(d.base, "Bar"), unit), plates: plates() } };
-    case "plateLoaded": return { kind: { type: "plateLoaded", base: fromUnit(num(d.base, "Base"), unit), plates: plates(), perSide: d.perSide } };
+    case "plateLoaded": return { kind: { type: "plateLoaded", base: fromUnit(num(d.base, "Empty machine", true), unit), plates: plates(), perSide: d.perSide } };
   }
 }
 

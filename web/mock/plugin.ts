@@ -41,9 +41,10 @@ const push = {
 const legs = { id: "r3", title: "C · Legs", enabledByDefault: true, alreadyApplied: false, latestWorkout: null, changes: [], unmanaged: [] };
 
 let reads = 0;
+let turnOns = 0;
 let cards = [
-  { id: "c1", routineId: "r1", routineTitle: "B · Pull", workoutId: "w9", createdAt: "2026-12-20T09:12:00Z", undoneAt: null, undoable: true, items: pull.changes.map((c) => ({ ...c, undoable: c.reason.kind !== "none", supersededAt: null })) },
-  { id: "c0", routineId: "r2", routineTitle: "A · Push", workoutId: "w8", createdAt: "2026-12-16T19:02:00Z", undoneAt: null, undoable: false, items: push.changes.slice(0, 2).map((c) => ({ ...c, undoable: false, supersededAt: "2026-12-19T19:00:00Z" })) },
+  { id: "c1", routineId: "r1", routineTitle: "B · Pull", workoutId: "w9", createdAt: Date.parse("2026-12-20T09:12:00Z"), undoneAt: null, undoable: true, items: pull.changes.map((c) => ({ ...c, undoable: c.reason.kind !== "none", supersededAt: null })) },
+  { id: "c0", routineId: "r2", routineTitle: "A · Push", workoutId: "w8", createdAt: Date.parse("2026-12-16T19:02:00Z"), undoneAt: null, undoable: false, items: push.changes.slice(0, 2).map((c) => ({ ...c, undoable: false, supersededAt: Date.parse("2026-12-19T19:00:00Z") })) },
 ];
 
 export function mockApi(): Plugin {
@@ -62,12 +63,16 @@ export function mockApi(): Plugin {
           if (reads < 2) { reads++; return send(200, { status: "reading", done: reads * 20, total: 45 }); }
           return send(200, { status: "ready", weightUnit: "kg", equipment, routines: [pull, push, legs] });
         }
-        if (url.pathname === "/api/welcome/turn-on") return send(200, { results: [pull, push, legs].map((r) => ({ routineId: r.id, title: r.title, status: r.latestWorkout ? "applied" : "no_workout", changes: r.changes })) });
+        if (url.pathname === "/api/welcome/turn-on") {
+          // The first Turn on fails one routine, so the done screen's "Try again" can be looked at.
+          const first = turnOns++ === 0;
+          return send(200, { results: [pull, push, legs].map((r) => ({ routineId: r.id, title: r.title, status: first && r.id === "r2" ? "failed" : r.latestWorkout ? "applied" : "no_workout", changes: first && r.id === "r2" ? [] : r.changes })) });
+        }
         if (url.pathname === "/api/equipment") return send(200, { equipment });
         if (url.pathname === "/api/routines") return send(200, { routines: [{ id: "r1", title: "B · Pull", enabled: true, unmanagedCount: 2 }, { id: "r2", title: "A · Push", enabled: true, unmanagedCount: 1 }, { id: "r3", title: "C · Legs", enabled: false, unmanagedCount: 0 }] });
         if (url.pathname === "/api/changes") return send(200, { changes: cards, nextCursor: null });
         if (/^\/api\/changes\/[^/]+\/undo$/.test(url.pathname)) {
-          cards = cards.map((c) => (url.pathname.includes(c.id) ? { ...c, undoneAt: new Date().toISOString(), undoable: false } : c));
+          cards = cards.map((c) => (url.pathname.includes(c.id) ? { ...c, undoneAt: Date.now(), undoable: false } : c));
           return send(200, { restored: 2, skipped: [{ position: 2, reason: "manual" }] });
         }
         if (req.method === "PUT" || req.method === "POST" || req.method === "DELETE") return send(req.method === "DELETE" ? 204 : 200, req.method === "DELETE" ? undefined : {});

@@ -44,7 +44,7 @@ export function Brand() {
 export function Footer() {
   return (
     <footer class="footer small faint">
-      <p>Rack is an independent project. It is not made, endorsed or supported by Hevy.</p>
+      <p>Independent companion for Hevy. Not affiliated with Hevy Studios. Rack is not made, endorsed or supported by Hevy.</p>
       <p>
         <Link href="/privacy">Data &amp; privacy</Link>
         {REPO_URL && <><span aria-hidden="true"> · </span><a href={REPO_URL} rel="noopener">Source</a></>}

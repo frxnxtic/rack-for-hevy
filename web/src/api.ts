@@ -18,10 +18,11 @@ export type Welcome =
   | { status: "ready"; weightUnit: Unit; equipment: GymItem[]; routines: WelcomeRoutine[] };
 export type TurnOnStatus = "applied" | "unchanged" | "no_workout" | "skipped" | "retry" | "failed";
 export type TurnOnResult = { routineId: string; title: string; status: TurnOnStatus; changes: ExerciseChange[] };
-export type FeedItem = ExerciseChange & { undoable: boolean; supersededAt: string | null };
+/** Times are epoch milliseconds, as the server stores them. */
+export type FeedItem = ExerciseChange & { undoable: boolean; supersededAt: number | null };
 export type Card = {
   id: string; routineId: string; routineTitle: string | null; workoutId: string;
-  createdAt: string; undoneAt: string | null; undoable: boolean; items: FeedItem[];
+  createdAt: number; undoneAt: number | null; undoable: boolean; items: FeedItem[];
 };
 export type RoutineRow = { id: string; title: string; enabled: boolean; unmanagedCount: number };
 

@@ -25,7 +25,8 @@ export function Privacy() {
         </ul>
 
         <h2>How long</h2>
-        <p>Until you disconnect. Disconnecting in <Link href="/app/settings">Settings</Link> deletes all of it immediately. If you remove Rack in Hevy's settings instead, everything is deleted the next time Rack tries to use its access.</p>
+        <p>Until you disconnect. Disconnecting in <Link href="/app/settings">Settings</Link> deletes all of it immediately. If you remove Rack in Hevy's settings instead, everything is deleted the next time Rack tries to use it (for example, when you open Rack).</p>
+        <p>Disconnecting in Rack does not remove the permission you granted in Hevy. To remove that too, open Hevy's settings, go to “Apps and AI plugins” and remove Rack there.</p>
 
         <h2>Who else sees it</h2>
         <p>No one. Rack runs on Cloudflare, which hosts the app and the database. Your data is never sold, shared, used for ads, combined with other people's data or used to train AI.</p>
