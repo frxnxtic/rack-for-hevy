@@ -145,6 +145,32 @@ describe("progress", () => {
     expect(r.plan.sets.map((s) => s.target)).toEqual([11, 10, 10]);
   });
 
+  it("barbell: a logged weight the plates cannot make is kept, never snapped down", () => {
+    const r = progress(barPlan(70, 20, range(8, 12), 3), fresh, done(81, [10, 10, 10]), true);
+    expect(r.plan.workingWeight).toBe(kg(81));
+    expect(r.reason).toEqual({ kind: "adoptActualWeight", from: kg(70), to: kg(81) });
+  });
+
+  it("barbell: a logged weight the plates can make is adopted as is", () => {
+    const r = progress(barPlan(70, 20, range(8, 12), 3), fresh, done(82.5, [10, 10, 10]), true);
+    expect(r.plan.workingWeight).toBe(kg(82.5));
+  });
+
+  it("barbell: planned weight equal to the logged one is not adopted", () => {
+    const r = progress(barPlan(81, 20, range(8, 12), 3), fresh, done(81, [10, 10, 10]), true);
+    expect(r.reason).toEqual({ kind: "raiseTargets" });
+    expect(r.plan.workingWeight).toBe(kg(81));
+  });
+
+  it("top of the ladder after learning 86: all reps at the top hold instead of dropping", () => {
+    const r = progress(stackPlan(86, [40, 46, 52, 58, 66, 72, 79, 86], range(8, 12), 3), fresh, done(86, [12, 12, 12]), true);
+    expect(r.plan.workingWeight).toBe(kg(86));
+    expect(r.reason.kind).toBe("extendRange");
+    const again = progress(r.plan, r.state, done(86, [14, 14, 14]), true);
+    expect(again.plan.workingWeight).toBe(kg(86));
+    expect(again.reason).toEqual({ kind: "none" });
+  });
+
   it("warmups are ignored and incomplete workouts leave the plan unchanged", () => {
     const p = stackPlan(59, [52, 59, 66, 73], range(10, 15), 3);
     const warm: PerformedSet = { weight: kg(20), reps: 10, working: false };

@@ -1,5 +1,5 @@
 import { nearest, nextLoad, type EquipmentSpec } from "./equipment";
-import type { Grams } from "./weight";
+import { sameWeight, type Grams } from "./weight";
 
 export type RepRange = { lower: number; upper: number };
 export type SetTarget = { range: RepRange; target: number };
@@ -56,6 +56,12 @@ export function progress(
   );
 }
 
+/** Majority weight of the working sets among `performed`; null if there are none. */
+export function workingMajority(performed: PerformedSet[]): Grams | null {
+  const working = performed.filter((s) => s.working);
+  return working.length === 0 ? null : majorityWeight(working);
+}
+
 /** Weight of most working sets; ties go to the heavier. */
 function majorityWeight(working: PerformedSet[]): Grams {
   const counts = new Map<Grams, number>();
@@ -84,13 +90,18 @@ function resetTargets(plan: ExercisePlan, range: RepRange): SetTarget[] {
 }
 
 // Rule 2: performed on a different weight than planned.
+// Plates define barbell / plate-loaded loads, so a logged weight they cannot make is kept as is
+// instead of being snapped (possibly down). Other equipment learns the weight before progress().
 function adoptActualWeight(plan: ExercisePlan, state: ProgressState, working: PerformedSet[]): ProgressResult | null {
-  const snapped = nearest(plan.equipment, majorityWeight(working));
-  if (snapped === plan.workingWeight) return null;
+  const logged = majorityWeight(working);
+  const snapped = nearest(plan.equipment, logged);
+  const type = plan.equipment.kind.type;
+  const target = (type === "barbell" || type === "plateLoaded") && !sameWeight(snapped, logged) ? logged : snapped;
+  if (target === plan.workingWeight) return null;
   return {
-    plan: { ...plan, workingWeight: snapped, sets: targets(plan, working) },
+    plan: { ...plan, workingWeight: target, sets: targets(plan, working) },
     state: { ...state, missStreak: 0 },
-    reason: { kind: "adoptActualWeight", from: plan.workingWeight, to: snapped },
+    reason: { kind: "adoptActualWeight", from: plan.workingWeight, to: target },
   };
 }
 

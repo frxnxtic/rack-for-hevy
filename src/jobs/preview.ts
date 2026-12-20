@@ -206,15 +206,18 @@ export function unmanagedOf(routine: HevyRoutine, mappedTemplates: Set<string>):
   return out;
 }
 
-/** exercise_template_id -> spec_json of the saved gym (what computeChanges reads). */
-function specByTemplate(gym: { equipment: EquipmentRow[]; mappings: MappingRow[] }): Map<string, string> {
+/** exercise_template_id -> spec_json and equipment id of the saved gym (what computeChanges reads). */
+function specByTemplate(gym: { equipment: EquipmentRow[]; mappings: MappingRow[] }): { specs: Map<string, string>; ids: Map<string, string> } {
   const spec = new Map(gym.equipment.map((e) => [e.id, e.spec_json]));
-  const out = new Map<string, string>();
+  const specs = new Map<string, string>();
+  const ids = new Map<string, string>();
   for (const m of gym.mappings) {
     const s = spec.get(m.equipment_id);
-    if (s !== undefined) out.set(m.exercise_template_id, s);
+    if (s === undefined) continue;
+    specs.set(m.exercise_template_id, s);
+    ids.set(m.exercise_template_id, m.equipment_id);
   }
-  return out;
+  return { specs, ids };
 }
 
 /**
@@ -256,7 +259,8 @@ export async function buildWelcome(env: Env, userId: string): Promise<Welcome | 
     }
   }
 
-  const ctx = computeCtx(unit, specByTemplate(gym));
+  const byTemplate = specByTemplate(gym);
+  const ctx = computeCtx(unit, byTemplate.specs, byTemplate.ids);
   const withWorkout = routines.filter((r) => latest.has(r.id));
   const cards = await db(getChangesForWorkouts(env, userId, withWorkout.map((r) => latest.get(r.id)!.id)));
   const states = await db(getProgressStatesFor(env, userId, withWorkout.map((r) => r.id)));

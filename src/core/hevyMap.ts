@@ -24,6 +24,8 @@ export type ExerciseChange = {
   targets: number[];
   stateBefore: ProgressState;
   stateAfter: ProgressState;
+  /** The gym's equipment as learned from this workout (a logged weight it could not make); persisted with the card. */
+  learned?: { equipmentId: string; specJson: string };
 };
 
 const isWorking = (type: string): boolean => type === "normal" || type === "failure";

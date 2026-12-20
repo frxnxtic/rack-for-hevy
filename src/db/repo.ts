@@ -146,7 +146,7 @@ export async function getManagedRoutine(env: Env, userId: string, routineId: str
 /** exercise_template_id -> raw equipment spec_json, for every mapped exercise of the user. */
 function equipmentByTemplateStmt(env: Env, userId: string): D1PreparedStatement {
   return env.DB.prepare(
-    `SELECT ee.exercise_template_id AS template_id, e.spec_json AS spec_json
+    `SELECT ee.exercise_template_id AS template_id, e.spec_json AS spec_json, e.id AS equipment_id
      FROM exercise_equipment ee JOIN equipment e ON e.id = ee.equipment_id AND e.hevy_user_id = ee.hevy_user_id
      WHERE ee.hevy_user_id = ?`,
   ).bind(userId);
@@ -190,15 +190,26 @@ function idChunks(ids: string[]): string[][] {
 }
 
 /** The user's unit and exercise_template_id -> spec_json, in one batch (one subrequest). */
-export async function loadComputeInputs(env: Env, userId: string): Promise<{ unit: "kg" | "lbs"; equipment: Map<string, string> }> {
-  const [u, eq] = await env.DB.batch<{ weight_unit?: string; template_id?: string; spec_json?: string }>([
+export async function loadComputeInputs(env: Env, userId: string): Promise<{ unit: "kg" | "lbs"; equipment: Map<string, string>; equipmentIds: Map<string, string> }> {
+  const [u, eq] = await env.DB.batch<{ weight_unit?: string; template_id?: string; spec_json?: string; equipment_id?: string }>([
     env.DB.prepare("SELECT weight_unit FROM users WHERE hevy_user_id = ?").bind(userId),
     equipmentByTemplateStmt(env, userId),
   ]);
   return {
     unit: u.results[0]?.weight_unit === "lbs" ? "lbs" : "kg",
     equipment: new Map(eq.results.map((r) => [r.template_id!, r.spec_json!])),
+    equipmentIds: new Map(eq.results.map((r) => [r.template_id!, r.equipment_id!])),
   };
+}
+
+/** Writes a spec learned from a logged workout. Guarded like every write: nothing for a removed user. */
+export function learnEquipmentSpecStmt(env: Env, userId: string, equipmentId: string, specJson: string): D1PreparedStatement {
+  return env.DB.prepare(`UPDATE equipment SET spec_json = ? WHERE hevy_user_id = ? AND id = ? AND EXISTS (SELECT 1 FROM users WHERE hevy_user_id = ?)`).bind(
+    specJson,
+    userId,
+    equipmentId,
+    userId,
+  );
 }
 
 export type ProgressStateRow = {

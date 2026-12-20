@@ -3,10 +3,10 @@ import type { HevyRoutine, HevyWorkout } from "../hevy/types";
 import { HevyApiError, HevyClient, NetworkError, RateLimitedError } from "../hevy/client";
 import { BudgetExhaustedError, reserveEnv } from "../budget";
 import { RefreshUnavailableError, RevokedError } from "../auth/tokens";
-import type { EquipmentSpec } from "../core/equipment";
+import { learnWeight, type EquipmentSpec } from "../core/equipment";
 import { applyChanges, performedFor, planFromRoutineExercise, type ExerciseChange } from "../core/hevyMap";
 import { currentRackNote, routineShows } from "../core/routineMatch";
-import { progress, type ProgressState } from "../core/progression";
+import { progress, workingMajority, type ProgressState } from "../core/progression";
 import { explain } from "../core/explain";
 import { DbError, db } from "../db/dbCall";
 import { LeaseBusyError, RoutineGoneError, withRoutineLease } from "../db/lease";
@@ -20,6 +20,7 @@ import {
   getProgressStates,
   loadComputeInputs,
   insertChangeStmt,
+  learnEquipmentSpecStmt,
   markChangeAppliedStmt,
   retryEvent,
   upsertProgressStateStmt,
@@ -139,16 +140,22 @@ export function isMaterial(c: ExerciseChange): boolean {
  * invocation. `specs` memoizes parsed equipment by spec_json, so loads() (memoized per spec
  * object) is computed once per piece of equipment for the whole invocation.
  */
-export type ComputeCtx = { unit: "kg" | "lbs"; equipment: Map<string, string>; specs: Map<string, EquipmentSpec | null> };
+export type ComputeCtx = {
+  unit: "kg" | "lbs";
+  equipment: Map<string, string>;
+  /** exercise_template_id -> equipment id: lets a learned spec be shared between exercises and persisted. */
+  equipmentIds: Map<string, string>;
+  specs: Map<string, EquipmentSpec | null>;
+};
 
-export function computeCtx(unit: "kg" | "lbs", equipment: Map<string, string>): ComputeCtx {
-  return { unit, equipment, specs: new Map() };
+export function computeCtx(unit: "kg" | "lbs", equipment: Map<string, string>, equipmentIds: Map<string, string> = new Map()): ComputeCtx {
+  return { unit, equipment, equipmentIds, specs: new Map() };
 }
 
 /** Unit and equipment of the user in one D1 batch. */
 export async function loadComputeCtx(env: Env, userId: string): Promise<ComputeCtx> {
-  const { unit, equipment } = await db(loadComputeInputs(env, userId));
-  return computeCtx(unit, equipment);
+  const { unit, equipment, equipmentIds } = await db(loadComputeInputs(env, userId));
+  return computeCtx(unit, equipment, equipmentIds);
 }
 
 function parseSpec(json: string | undefined): EquipmentSpec | null {
@@ -200,7 +207,11 @@ export function stateStmts(
   changes: ExerciseChange[],
   states: Map<number, ProgressStateRow>,
 ): D1PreparedStatement[] {
-  return changes.map((c) => {
+  // Equipment learned from the workout goes in the same batch; the last card of one equipment holds its fullest spec.
+  const learned = new Map<string, string>();
+  for (const c of changes) if (c.learned) learned.set(c.learned.equipmentId, c.learned.specJson);
+  const specStmts = [...learned].map(([id, json]) => learnEquipmentSpecStmt(env, userId, id, json));
+  const stateOnly = changes.map((c) => {
     const s = states.get(c.position);
     const keep = s && s.exercise_template_id === c.templateId;
     return upsertProgressStateStmt(env, userId, routineId, {
@@ -212,11 +223,14 @@ export function stateStmts(
       range_extended: c.stateAfter.rangeExtended ? 1 : 0,
     });
   });
+  return [...stateOnly, ...specStmts];
 }
 
 /** Rule per managed exercise of `routine` against `workout`. No I/O: inputs come from `ctx` and `states`. */
 export function computeChanges(ctx: ComputeCtx, routine: HevyRoutine, workout: HevyWorkout, states: Map<number, ProgressStateRow>): ExerciseChange[] {
-  const { unit, equipment, specs } = ctx;
+  const { unit, equipment, equipmentIds, specs } = ctx;
+  // Specs learned during this pass, so exercises on the same equipment see them. Never written back to ctx.
+  const learnedSpecs = new Map<string, EquipmentSpec>();
   const changes: ExerciseChange[] = [];
   const specOf = (json: string | undefined): EquipmentSpec | null => {
     if (!json) return null;
@@ -224,8 +238,11 @@ export function computeChanges(ctx: ComputeCtx, routine: HevyRoutine, workout: H
     return specs.get(json)!;
   };
   routine.exercises.forEach((ex, position) => {
-    const spec = specOf(equipment.get(ex.exercise_template_id));
-    if (!spec) return; // no equipment mapping: not managed
+    const equipmentId = equipmentIds.get(ex.exercise_template_id);
+    const learnKey = equipmentId ?? ex.exercise_template_id;
+    const stored0 = specOf(equipment.get(ex.exercise_template_id));
+    if (!stored0) return; // no equipment mapping: not managed
+    let spec = learnedSpecs.get(learnKey) ?? stored0;
     // State of a different exercise at this position (routine was edited) does not carry over.
     const row = states.get(position);
     const stored = row && row.exercise_template_id === ex.exercise_template_id ? row : undefined;
@@ -233,6 +250,17 @@ export function computeChanges(ctx: ComputeCtx, routine: HevyRoutine, workout: H
     if (!plan) return;
     const performed = performedFor(workout, position, ex.exercise_template_id, routine);
     if (performed.sets.length === 0) return; // not done in this workout: nothing to report
+
+    // A weight logged on working sets exists in the user's gym: learn it before progressing.
+    let learned: ExerciseChange["learned"];
+    const logged = performed.allWorkingSetsLogged ? workingMajority(performed.sets) : null;
+    const grown = logged === null ? null : learnWeight(spec, logged);
+    if (grown) {
+      spec = grown;
+      learnedSpecs.set(learnKey, grown);
+      if (equipmentId !== undefined) learned = { equipmentId, specJson: JSON.stringify(grown) };
+    }
+    plan.equipment = spec;
 
     const stateBefore: ProgressState = stored
       ? { missStreak: stored.miss_streak, rangeExtended: stored.range_extended === 1 }
@@ -251,6 +279,7 @@ export function computeChanges(ctx: ComputeCtx, routine: HevyRoutine, workout: H
       stateAfter: result.state,
     };
     // Reason none keeps the existing Rack note as it is.
+    if (learned) change.learned = learned;
     if (result.reason.kind !== "none") change.after.rackNote = explain(change, unit) || null;
     changes.push(change);
   });

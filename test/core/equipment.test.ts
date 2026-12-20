@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { loads, nearest, nextLoad, type EquipmentSpec } from "../../src/core/equipment";
+import { learnWeight, loads, nearest, nextLoad, type EquipmentSpec } from "../../src/core/equipment";
 import { kgToGrams as kg, gramsToKg, lbToGrams as lb } from "../../src/core/weight";
 
 const latStack: EquipmentSpec = {
@@ -111,5 +111,29 @@ describe("equipment", () => {
       },
     };
     for (const g of loads(b)) expect(kg(gramsToKg(g))).toBe(g);
+  });
+});
+
+describe("learnWeight", () => {
+  const stack: EquipmentSpec = { kind: { type: "machineStack", weights: [40000, 46000, 79000] } };
+  it("adds an unreachable weight to a stack, sorted", () => {
+    const l = learnWeight(stack, 86000);
+    expect(l && l.kind.type === "machineStack" && l.kind.weights).toEqual([40000, 46000, 79000, 86000]);
+    const m = learnWeight(stack, 50000);
+    expect(m && m.kind.type === "machineStack" && m.kind.weights).toEqual([40000, 46000, 50000, 79000]);
+  });
+  it("returns null for a reachable weight (±1 g) and for zero", () => {
+    expect(learnWeight(stack, 46001)).toBeNull();
+    expect(learnWeight(stack, 0)).toBeNull();
+  });
+  it("adds to bodyweight add-ons; leaves plate equipment alone", () => {
+    const bw = learnWeight({ kind: { type: "bodyweight", addOns: [5000] } }, 7500);
+    expect(bw && bw.kind.type === "bodyweight" && bw.kind.addOns).toEqual([5000, 7500]);
+    expect(learnWeight({ kind: { type: "barbell", bar: 20000, plates: [{ weight: 20000, pairs: 1 }] } }, 81000)).toBeNull();
+    expect(learnWeight({ kind: { type: "plateLoaded", base: 0, plates: [{ weight: 20000, pairs: 1 }], perSide: true } }, 33000)).toBeNull();
+  });
+  it("does not mutate the input", () => {
+    learnWeight(stack, 86000);
+    expect(stack.kind.type === "machineStack" && stack.kind.weights).toEqual([40000, 46000, 79000]);
   });
 });

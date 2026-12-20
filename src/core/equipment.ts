@@ -1,4 +1,4 @@
-import type { Grams } from "./weight";
+import { sameWeight, type Grams } from "./weight";
 
 export type PlatePair = { weight: Grams; pairs: number };
 
@@ -84,4 +84,26 @@ export function nearest(spec: EquipmentSpec, target: Grams): Grams {
     if (cd < bd || (cd === bd && c > best)) best = c;
   }
   return best;
+}
+
+/**
+ * A weight the user logged on working sets exists in their gym. Returns a new spec that can
+ * make `weight`, or null when it already can (±1 g), when there is nothing to learn (zero),
+ * or when plates define the loads (barbell, plateLoaded). Never mutates `spec`.
+ */
+export function learnWeight(spec: EquipmentSpec, weight: Grams): EquipmentSpec | null {
+  if (weight <= 0 || loads(spec).some((w) => sameWeight(w, weight))) return null;
+  const k = spec.kind;
+  const add = (list: Grams[]): Grams[] => [...list, weight].sort((a, b) => a - b);
+  switch (k.type) {
+    case "machineStack":
+    case "dumbbells":
+    case "fixed":
+      return { kind: { ...k, weights: add(k.weights) } };
+    case "bodyweight":
+      return { kind: { ...k, addOns: add(k.addOns) } };
+    case "barbell":
+    case "plateLoaded":
+      return null;
+  }
 }
