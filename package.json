@@ -8,20 +8,27 @@
   "scripts": {
     "test": "vitest run",
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
-    "typecheck": "tsc --noEmit"
+    "deploy": "npm run build:web && wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "dev:web": "vite --config web/vite.mock.config.ts",
+    "build:web": "vite build --config web/vite.config.ts",
+    "typecheck:web": "tsc --noEmit -p web/tsconfig.json"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "description": "",
   "dependencies": {
-    "hono": "^5.0.3"
+    "@fontsource-variable/archivo": "^5.3.1",
+    "hono": "^5.0.3",
+    "preact": "^11.3.0"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.13.0",
     "@cloudflare/workers-types": "^5.20261217.1",
+    "@preact/preset-vite": "^2.10.6",
     "typescript": "^7.1.2",
+    "vite": "^8.4.4",
     "vitest": "^5.1.2",
     "wrangler": "^4.172.1"
   },
