@@ -62,6 +62,7 @@ describe("GET /api/welcome", () => {
     expect(await count("equipment")).toBeGreaterThan(0);
     expect(await count("exercise_equipment")).toBe(4);
 
+    expect(body.status).toBe("ready");
     expect(body.weightUnit).toBe("kg");
     const names = body.equipment.map((e: any) => e.templateIds).flat().sort();
     expect(names).toEqual(["TPL-FACE", "TPL-HAM", "TPL-LAT", "TPL-ROW"]);
@@ -103,9 +104,9 @@ describe("GET /api/welcome", () => {
     const h = fakeHevyWorld({ routines: [r] });
     restore = h.restore;
     const body = (await (await req("/api/welcome")).json()) as any;
-    expect(body.routines[0].unmanaged).toEqual([
-      { position: 2, title: "Face Pull", why: "noRange" },
-      { position: 3, title: "Hammer Curl", why: "noWeight" },
+    expect(body.routines[0].unmanaged).toMatchObject([
+      { position: 2, templateId: "TPL-FACE", title: "Face Pull", why: "noRange" },
+      { position: 3, templateId: "TPL-HAM", title: "Hammer Curl", why: "noWeight", changeWithDefaultRange: null },
     ]);
   });
 
@@ -238,9 +239,9 @@ describe("GET/PUT /api/routines", () => {
     const h = fakeHevyWorld({ routines: [pullRoutine(), legRoutine()] });
     restore = h.restore;
     let body = (await (await req("/api/routines")).json()) as any;
-    expect(body.routines).toEqual([
-      { id: "r-pull-1", title: "Pull Day", enabled: false },
-      { id: "r-leg-1", title: "Leg Day", enabled: false },
+    expect(body.routines).toMatchObject([
+      { id: "r-pull-1", title: "Pull Day", enabled: false, unmanagedCount: 5 },
+      { id: "r-leg-1", title: "Leg Day", enabled: false, unmanagedCount: 5 },
     ]);
     expect((await req("/api/routines", { method: "PUT", body: { routineId: "r-leg-1", enabled: true } })).status).toBe(200);
     body = (await (await req("/api/routines")).json()) as any;
@@ -250,5 +251,142 @@ describe("GET/PUT /api/routines", () => {
     expect(body.routines[1].enabled).toBe(false);
     expect((await req("/api/routines", { method: "PUT", body: { routineId: "ghost", enabled: true } })).status).toBe(404);
     expect((await req("/api/routines", { method: "PUT", body: { routineId: "r-leg-1" } })).status).toBe(400);
+  });
+});
+
+describe("fix round 1", () => {
+  it("unmapped exercises are listed as noEquipment; welcome guesses only the missing templates and keeps edits", async () => {
+    const h = fakeHevyWorld();
+    restore = h.restore;
+    await req("/api/welcome");
+    await env.DB.prepare("UPDATE equipment SET name = 'My cables' WHERE hevy_user_id = ? AND name LIKE 'Cable%'").bind(USER).run();
+    await env.DB.prepare("DELETE FROM exercise_equipment WHERE hevy_user_id = ? AND exercise_template_id = 'TPL-HAM'").bind(USER).run();
+    // Hammer Curl is unmapped now: welcome guesses it again (reusing the existing dumbbells row), nothing else is touched.
+    const before = h.calls.length;
+    const body = (await (await req("/api/welcome")).json()) as any;
+    const fetched = h.calls.slice(before).filter((c) => c.url.includes("exercise_templates")).map((c) => c.url.split("/").pop());
+    expect(fetched).toEqual(["TPL-HAM"]);
+    expect(body.routines[0].unmanaged).toEqual([]);
+    expect(body.equipment.some((e: any) => e.name === "My cables")).toBe(true);
+    expect(body.equipment.find((e: any) => e.templateIds.includes("TPL-HAM")).name).toBe("Dumbbells");
+  });
+
+  it("a template deleted in Hevy shows up as noEquipment and is not refetched forever", async () => {
+    const r = pullRoutine();
+    r.exercises[3].exercise_template_id = "TPL-GONE";
+    const h = fakeHevyWorld({ routines: [r] });
+    restore = h.restore;
+    const body = (await (await req("/api/welcome")).json()) as any;
+    expect(body.status).toBe("ready");
+    expect(body.routines[0].unmanaged).toMatchObject([{ position: 3, templateId: "TPL-GONE", why: "noEquipment" }]);
+  });
+
+  it("GET /api/routines reports unmanagedCount", async () => {
+    const r = pullRoutine();
+    r.exercises[2].sets.forEach((s) => (s.rep_range = null));
+    const h = fakeHevyWorld({ routines: [r] });
+    restore = h.restore;
+    await req("/api/welcome");
+    const body = (await (await req("/api/routines")).json()) as any;
+    expect(body.routines[0]).toMatchObject({ id: "r-pull-1", unmanagedCount: 1 });
+  });
+
+  it("the preview of a no-range exercise equals what Turn on then does", async () => {
+    const r = pullRoutine();
+    r.exercises[2].sets.forEach((s) => (s.rep_range = null)); // Face Pull 25 kg, done 1 set of 15
+    const w = pullWorkout();
+    w.exercises[2].sets = [0, 1].map((i) => ({ ...w.exercises[2].sets[0], index: i, reps: 12 }));
+    const h = fakeHevyWorld({ routines: [r], workouts: [w] });
+    restore = h.restore;
+    const welcome = (await (await req("/api/welcome")).json()) as any;
+    const entry = welcome.routines[0].unmanaged.find((u: any) => u.position === 2);
+    expect(entry.why).toBe("noRange");
+    expect(entry.changeWithDefaultRange).toMatchObject({ position: 2, templateId: "TPL-FACE" });
+    const res = (await (await req("/api/welcome/turn-on", { method: "POST", body: { routineIds: ["r-pull-1"], defaultRangeFor: [{ routineId: "r-pull-1", position: 2 }] } })).json()) as any;
+    const done = res.results[0].changes.find((c: any) => c.position === 2);
+    expect(done).toEqual(entry.changeWithDefaultRange);
+  });
+
+  it("welcome after turn-on returns the card's items with alreadyApplied", async () => {
+    const h = fakeHevyWorld();
+    restore = h.restore;
+    await req("/api/welcome");
+    await req("/api/welcome/turn-on", { method: "POST", body: { routineIds: ["r-pull-1"], defaultRangeFor: [] } });
+    const body = (await (await req("/api/welcome")).json()) as any;
+    expect(body.routines[0].alreadyApplied).toBe(true);
+    expect(body.routines[0].changes.find((c: any) => c.templateId === "TPL-LAT").reason).toMatchObject({ kind: "increaseWeight", to: 59000 });
+  });
+
+  it("a D1 failure in the session check is 503, not 401", async () => {
+    const real = env.DB;
+    const broken = { prepare: () => { throw new Error("d1 down"); } } as unknown as D1Database;
+    const { api } = await import("../../src/api/routes");
+    const res = await api.request("/me", { headers: { cookie: "rack_session=sess-api" } }, { ...env, DB: broken });
+    expect(res.status).toBe(503);
+    expect(env.DB).toBe(real);
+  });
+});
+
+describe("resumable welcome (Workers free plan)", () => {
+  function bigWorld() {
+    const routines: HevyRoutine[] = [];
+    let n = 0;
+    for (let i = 0; i < 5; i++) {
+      const r = clone(pullRoutine());
+      r.id = `r-big-${i}`;
+      r.title = `Big ${i}`;
+      r.exercises = Array.from({ length: 9 }, () => {
+        const ex = clone(pullRoutine().exercises[0]);
+        ex.exercise_template_id = `TPL-N${n++}`;
+        ex.title = `Ex ${n}`;
+        return ex;
+      });
+      routines.push(r);
+    }
+    return fakeHevyWorld({ routines, workouts: [] });
+  }
+
+  it("45 templates take 3 calls, none exceeds 50 fetches", async () => {
+    const h = bigWorld();
+    restore = h.restore;
+    const seen: any[] = [];
+    for (let i = 0; i < 3; i++) {
+      const before = h.calls.length;
+      const body = (await (await req("/api/welcome")).json()) as any;
+      expect(h.calls.length - before, `call ${i}`).toBeLessThanOrEqual(50);
+      seen.push(body);
+    }
+    expect(seen[0]).toEqual({ status: "reading", done: 20, total: 45 });
+    expect(seen[1]).toEqual({ status: "reading", done: 40, total: 45 });
+    expect(seen[2].status).toBe("ready");
+    expect(seen[2].routines).toHaveLength(5);
+    expect(await count("exercise_equipment")).toBe(45);
+    expect(await count("welcome_cache")).toBe(0);
+    // Every template was read exactly once across the three calls.
+    expect(getsOf(h.calls, "exercise_templates")).toHaveLength(45);
+  });
+
+  it("turn-on handles 4 routines per call, the rest come back as retry", async () => {
+    const routines: HevyRoutine[] = [];
+    const workouts: HevyWorkout[] = [];
+    for (let i = 0; i < 6; i++) {
+      const r = clone(pullRoutine());
+      r.id = `r-${i}`;
+      routines.push(r);
+      const w = clone(pullWorkout());
+      w.id = `w-${i}`;
+      w.routine_id = r.id;
+      workouts.push(w);
+    }
+    const h = fakeHevyWorld({ routines, workouts });
+    restore = h.restore;
+    await req("/api/welcome");
+    const ids = routines.map((r) => r.id);
+    const first = (await (await req("/api/welcome/turn-on", { method: "POST", body: { routineIds: ids, defaultRangeFor: [] } })).json()) as any;
+    expect(first.results.map((r: any) => r.status)).toEqual(["applied", "applied", "applied", "applied", "retry", "retry"]);
+    expect(puts(h.calls)).toHaveLength(4);
+    const second = (await (await req("/api/welcome/turn-on", { method: "POST", body: { routineIds: ids, defaultRangeFor: [] } })).json()) as any;
+    expect(second.results.map((r: any) => r.status)).toEqual(Array(6).fill("applied"));
+    expect(puts(h.calls)).toHaveLength(6);
   });
 });

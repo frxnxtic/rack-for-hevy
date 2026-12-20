@@ -20,7 +20,7 @@ import {
   upsertMappingStmt,
 } from "../db/repo";
 import { HevyApiError, HevyClient } from "../hevy/client";
-import { buildWelcome, loadGym, turnOn, type TurnOnInput } from "../jobs/preview";
+import { buildWelcome, loadGym, turnOn, unmanagedOf, type TurnOnInput } from "../jobs/preview";
 import { isTransient } from "../jobs/processWorkout";
 import { UndoError, undoChange } from "../jobs/undo";
 import type { ExerciseChange } from "../core/hevyMap";
@@ -38,7 +38,7 @@ type Ctx = Context<{ Bindings: Env; Variables: Vars }>;
 /** Session cookie -> user; 401 otherwise. */
 api.use("*", async (c, next) => {
   const sid = getCookie(c, SESSION_COOKIE);
-  const userId = sid ? await getSessionUser(c.env, sid).catch(() => null) : null;
+  const userId = sid ? await db(getSessionUser(c.env, sid)) : null; // a D1 failure is a 503, not a logout
   if (!userId) return c.json({ error: "unauthorized" }, 401);
   c.set("userId", userId);
   await next();
@@ -109,16 +109,20 @@ api.post("/welcome/turn-on", async (c) => {
   ) {
     throw new ApiError(400, "bad_request", "defaultRangeFor must be an array of { routineId, position }");
   }
-  const input: TurnOnInput = { routineIds: ids as string[], defaultRangeFor: ranges as TurnOnInput["defaultRangeFor"] };
+  const settled = b.settled ?? [];
+  if (!Array.isArray(settled) || !settled.every((x) => typeof x === "string")) throw new ApiError(400, "bad_request", "settled must be an array of ids");
+  const input: TurnOnInput = { routineIds: ids as string[], defaultRangeFor: ranges as TurnOnInput["defaultRangeFor"], settled: settled as string[] };
   return c.json({ results: await turnOn(c.env, user(c), input) });
 });
 
 // ---- Routines ----
 
 api.get("/routines", async (c) => {
-  const [routines, managed] = await Promise.all([new HevyClient(c.env, user(c)).getRoutines(), db(listManagedRoutines(c.env, user(c)))]);
+  const uid = user(c);
+  const [routines, managed, gym] = await Promise.all([new HevyClient(c.env, uid).getRoutines(), db(listManagedRoutines(c.env, uid)), db(listEquipment(c.env, uid))]);
   const on = new Map(managed.map((m) => [m.routine_id, m.enabled === 1]));
-  return c.json({ routines: routines.map((r) => ({ id: r.id, title: r.title, enabled: on.get(r.id) ?? false })) });
+  const mapped = new Set(gym.mappings.map((m) => m.exercise_template_id));
+  return c.json({ routines: routines.map((r) => ({ id: r.id, title: r.title, enabled: on.get(r.id) ?? false, unmanagedCount: unmanagedOf(r, mapped).length })) });
 });
 
 api.put("/routines", async (c) => {

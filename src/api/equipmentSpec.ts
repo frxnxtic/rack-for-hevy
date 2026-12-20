@@ -3,8 +3,9 @@ import type { EquipmentKind, EquipmentSpec, PlatePair } from "../core/equipment"
 export const MAX_GRAMS = 500_000;
 export const MAX_WEIGHTS = 200;
 export const MAX_PAIRS = 20;
-/** Plate subset sums are enumerated by loads(); cap the raw number of combinations. */
-const MAX_COMBINATIONS = 1_000_000;
+/** loads() enumerates distinct plate subset sums; cap their number. */
+const MAX_DISTINCT_SUMS = 20_000;
+const MAX_PLATE_KINDS = 30;
 
 export class SpecError extends Error {
   constructor(public detail: string) {
@@ -25,15 +26,25 @@ function weights(v: unknown, field: string): number[] {
 
 function plates(v: unknown): PlatePair[] {
   if (!Array.isArray(v)) throw new SpecError("plates must be an array");
-  if (v.length > MAX_WEIGHTS) throw new SpecError(`plates has more than ${MAX_WEIGHTS} entries`);
-  let combos = 1;
-  return v.map((p): PlatePair => {
+  if (v.length > MAX_PLATE_KINDS) throw new SpecError(`plates has more than ${MAX_PLATE_KINDS} entries`);
+  const out = v.map((p): PlatePair => {
     if (!isObj(p) || !isInt(p.weight, 1, MAX_GRAMS)) throw new SpecError(`plate weight must be integer grams between 1 and ${MAX_GRAMS}`);
     if (!isInt(p.pairs, 0, MAX_PAIRS)) throw new SpecError(`plate pairs must be an integer between 0 and ${MAX_PAIRS}`);
-    combos *= p.pairs + 1;
-    if (combos > MAX_COMBINATIONS) throw new SpecError("too many plate combinations");
     return { weight: p.weight, pairs: p.pairs };
   });
+  // Same enumeration as loads(), aborted as soon as it gets too large.
+  let sums = new Set<number>([0]);
+  for (const plate of out) {
+    const next = new Set<number>();
+    for (const sum of sums) {
+      for (let n = 0; n <= plate.pairs; n++) {
+        next.add(sum + plate.weight * n);
+        if (next.size > MAX_DISTINCT_SUMS) throw new SpecError("too many plate combinations");
+      }
+    }
+    sums = next;
+  }
+  return out;
 }
 
 /** Validates an untrusted spec and returns a clean copy (unknown fields dropped). */

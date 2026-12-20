@@ -10,7 +10,7 @@ const KG_PLATES = [25, 20, 15, 10, 5, 2.5, 1.25];
 const LB_PLATES = [45, 35, 25, 10, 5, 2.5];
 
 /** Distinct working-set weights (> 0), ascending. Working = normal/failure with reps > 0. */
-function observedWeights(history: HevyHistoryEntry[]): Grams[] {
+export function observedWeights(history: HevyHistoryEntry[]): Grams[] {
   const set = new Set<Grams>();
   for (const h of history) {
     if (h.set_type !== "normal" && h.set_type !== "failure") continue;

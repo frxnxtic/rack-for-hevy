@@ -77,6 +77,7 @@ describe("spec validation", () => {
     ["plateLoaded without perSide", { kind: { type: "plateLoaded", base: 0, plates: [] } }],
     ["bad addOn", { kind: { type: "machineStack", weights: [1000], addOn: 0 } }],
     ["combinatorial explosion", { kind: { type: "barbell", bar: 20000, plates: Array.from({ length: 20 }, (_, i) => ({ weight: 1000 + i * 7, pairs: 20 })) } }],
+    ["more than 30 plate kinds", { kind: { type: "barbell", bar: 20000, plates: Array.from({ length: 31 }, () => ({ weight: 1000, pairs: 1 })) } }],
   ];
   for (const [name, spec] of bad) {
     it(`rejects ${name}`, async () => {
@@ -96,6 +97,9 @@ describe("spec validation", () => {
       { kind: { type: "bodyweight", addOns: [2500] } },
     ];
     for (const spec of good) expect((await create(spec)).res.status).toBe(201);
+    // The guessed default barbell (7 plate sizes x 4 pairs) must stay editable.
+    const kg = [25, 20, 15, 10, 5, 2.5, 1.25].map((k) => ({ weight: k * 1000, pairs: 4 }));
+    expect((await create({ kind: { type: "barbell", bar: 20000, plates: kg } })).res.status).toBe(201);
     const { body } = await create({ kind: { type: "fixed", weights: [1000], evil: 1 }, extra: true });
     expect(body.spec).toEqual({ kind: { type: "fixed", weights: [1000] } });
   });

@@ -1,15 +1,18 @@
 import type { Env } from "../env";
 import { RevokedError } from "../auth/tokens";
 import { ApiError } from "../api/errors";
-import { guessGym, type GuessedEquipment } from "../core/gymGuess";
+import { guessGym, observedWeights, type GuessedEquipment } from "../core/gymGuess";
 import type { EquipmentSpec } from "../core/equipment";
-import { withDefaultRange, type ExerciseChange } from "../core/hevyMap";
+import { withDefaultRange, withDefaultRangeApplied, type ExerciseChange } from "../core/hevyMap";
+import { gramsToKg } from "../core/weight";
 import { DbError, db } from "../db/dbCall";
 import { LeaseBusyError, RoutineGoneError, withRoutineLease } from "../db/lease";
 import {
-  countEquipment,
+  deleteWelcomeCacheStmt,
   disableOthersStmt,
   getChangeForWorkout,
+  getWelcomeCache,
+  putWelcomeCacheStmt,
   getUser,
   insertEquipmentStmt,
   listEquipment,
@@ -17,24 +20,38 @@ import {
   upsertMappingStmt,
 } from "../db/repo";
 import { HevyApiError, HevyClient } from "../hevy/client";
-import type { HevyExerciseTemplate, HevyRoutine, HevyWorkout } from "../hevy/types";
+import type { HevyHistoryEntry, HevyRoutine, HevyWorkout } from "../hevy/types";
 import { applyForRoutine, computeChanges, isMaterial, isTransient, resume } from "./processWorkout";
 
 const WORKOUT_PAGES = 3;
 const HISTORY_DAYS = 90;
 const FETCH_CHUNK = 5;
+/** Workers free plan: <= 50 subrequests per invocation. 20 templates x 2 reads + routines + workouts stays below. */
+const TEMPLATES_PER_CALL = 20;
+/** Turn on: each routine costs up to ~5 Hevy requests. */
+export const ROUTINES_PER_TURN_ON = 4;
 
 export type GymItem = GuessedEquipment & { exercises: { templateId: string; title: string }[] };
-export type UnmanagedExercise = { position: number; title: string; why: "noRange" | "noWeight" };
+export type UnmanagedExercise = {
+  position: number;
+  templateId: string;
+  title: string;
+  why: "noEquipment" | "noRange" | "noWeight";
+  /** For noRange: the change Turn on would make once the default range 8–12 is set; null if none. */
+  changeWithDefaultRange: ExerciseChange | null;
+};
 export type WelcomeRoutine = {
   id: string;
   title: string;
   enabledByDefault: true;
   latestWorkout: { id: string; startTime: string } | null;
+  /** A card for the latest workout already exists (Turn on ran): `changes` are the card's items. */
+  alreadyApplied: boolean;
   changes: ExerciseChange[];
   unmanaged: UnmanagedExercise[];
 };
-export type Welcome = { weightUnit: "kg" | "lbs"; equipment: GymItem[]; routines: WelcomeRoutine[] };
+export type Welcome = { status: "ready"; weightUnit: "kg" | "lbs"; equipment: GymItem[]; routines: WelcomeRoutine[] };
+export type WelcomeReading = { status: "reading"; done: number; total: number };
 
 export type TurnOnStatus = "applied" | "unchanged" | "no_workout" | "skipped" | "retry" | "failed";
 export type TurnOnResult = { routineId: string; title: string; status: TurnOnStatus; changes: ExerciseChange[] };
@@ -70,28 +87,47 @@ function templateTitles(routines: HevyRoutine[]): Map<string, string> {
   return titles;
 }
 
-/** Reads templates and 90 days of history for every exercise, guesses the gym and saves it (first writer wins). */
-async function guessAndSaveGym(env: Env, userId: string, client: HevyClient, routines: HevyRoutine[], unit: "kg" | "lbs"): Promise<void> {
-  const titles = templateTitles(routines);
+/**
+ * Reads up to TEMPLATES_PER_CALL not-yet-cached templates (template + 90 days of history) into
+ * welcome_cache. Returns how many of `missing` are cached afterwards.
+ */
+async function fillCache(env: Env, userId: string, client: HevyClient, titles: Map<string, string>, missing: string[]): Promise<number> {
   const since = new Date(Date.now() - HISTORY_DAYS * 86_400_000).toISOString();
-  const inputs = (
-    await inChunks([...titles.keys()], async (templateId) => {
-      try {
-        const [template, history] = await Promise.all([client.getExerciseTemplate(templateId), client.getExerciseHistory(templateId, since)]);
-        return { templateId, template: template as HevyExerciseTemplate, history };
-      } catch (e) {
-        if (e instanceof HevyApiError && e.status === 404) return null; // a deleted template: not managed
-        throw e;
-      }
-    })
-  ).filter((x) => x !== null);
-  const guessed = guessGym(inputs, unit);
+  const rows = await inChunks(missing.slice(0, TEMPLATES_PER_CALL), async (templateId) => {
+    try {
+      const [template, history] = await Promise.all([client.getExerciseTemplate(templateId), client.getExerciseHistory(templateId, since)]);
+      return { template_id: templateId, title: template.title ?? titles.get(templateId) ?? null, equipment: template.equipment as string | null, weights_json: JSON.stringify(observedWeights(history)) };
+    } catch (e) {
+      if (e instanceof HevyApiError && e.status === 404) return { template_id: templateId, title: titles.get(templateId) ?? null, equipment: null, weights_json: "[]" }; // deleted template
+      throw e;
+    }
+  });
+  if (rows.length > 0) await db(env.DB.batch(rows.map((r) => putWelcomeCacheStmt(env, userId, r))));
+  return rows.length;
+}
+
+/** Guesses the gym for the unmapped templates from the cache; INSERT OR IGNORE never overwrites user edits. */
+async function guessFromCache(env: Env, userId: string, unmapped: string[], cache: Awaited<ReturnType<typeof getWelcomeCache>>, titles: Map<string, string>, unit: "kg" | "lbs"): Promise<void> {
+  const inputs = unmapped.flatMap((templateId) => {
+    const c = cache.get(templateId);
+    if (!c || c.equipment === null) return [];
+    const weights = JSON.parse(c.weights_json) as number[];
+    const history = weights.map(
+      (g): HevyHistoryEntry => ({
+        workout_id: "", workout_title: "", workout_start_time: "", workout_end_time: "", exercise_template_id: templateId,
+        weight_kg: gramsToKg(g), reps: 1, distance_meters: null, duration_seconds: null, rpe: null, custom_metric: null, set_type: "normal",
+      }),
+    );
+    return [{ templateId, template: { id: templateId, title: c.title ?? templateId, type: "", primary_muscle_group: "", secondary_muscle_groups: [], equipment: c.equipment, is_custom: false, thumbnail_url: null }, history }];
+  });
   const stmts: D1PreparedStatement[] = [];
-  for (const g of guessed) {
+  for (const g of guessGym(inputs, unit)) {
     // Ids are global in D1: namespace the guessed ids by user.
     const id = `${userId}:${g.id}`;
     stmts.push(insertEquipmentStmt(env, userId, id, g.name, JSON.stringify(g.spec), true));
-    for (const t of g.templateIds) stmts.push(upsertMappingStmt(env, userId, t, id, titles.get(t) ?? null, true));
+    for (const t of g.templateIds) {
+      stmts.push(upsertMappingStmt(env, userId, t, id, titles.get(t) ?? null, true), deleteWelcomeCacheStmt(env, userId, t));
+    }
   }
   if (stmts.length > 0) await db(env.DB.batch(stmts));
 }
@@ -112,46 +148,84 @@ export async function loadGym(env: Env, userId: string): Promise<GymItem[]> {
 }
 
 /** Why Rack cannot manage this exercise, or null when it can. */
-function whyUnmanaged(ex: HevyRoutine["exercises"][number]): "noRange" | "noWeight" | null {
+function whyUnmanaged(ex: HevyRoutine["exercises"][number], mapped: boolean): UnmanagedExercise["why"] | null {
+  if (!mapped) return "noEquipment";
   const working = ex.sets.filter((s) => isWorking(s.type));
   if (!working.some((s) => s.weight_kg !== null)) return "noWeight";
   if (working.some((s) => s.rep_range?.start == null || s.rep_range?.end == null)) return "noRange";
   return null;
 }
 
+/** Unmanaged exercises of a routine (without the default-range preview). */
+export function unmanagedOf(routine: HevyRoutine, mappedTemplates: Set<string>): Omit<UnmanagedExercise, "changeWithDefaultRange">[] {
+  const out: Omit<UnmanagedExercise, "changeWithDefaultRange">[] = [];
+  routine.exercises.forEach((ex, position) => {
+    const why = whyUnmanaged(ex, mappedTemplates.has(ex.exercise_template_id));
+    if (why) out.push({ position, templateId: ex.exercise_template_id, title: ex.title, why });
+  });
+  return out;
+}
+
 /**
- * «Here's what I'd do». Saves the guessed gym when the user has none yet; everything else is
- * read-only: nothing is written to Hevy, and no change or progress rows are created.
+ * «Here's what I'd do», resumable. Each call reads routines and workouts, then up to 20 templates
+ * not cached yet; `reading` until all are cached, then the gym is guessed from the cache and saved
+ * (only for templates without equipment; user edits are never overwritten). Nothing is written to
+ * Hevy; no change, progress or managed rows are created.
  */
-export async function buildWelcome(env: Env, userId: string): Promise<Welcome> {
+export async function buildWelcome(env: Env, userId: string): Promise<Welcome | WelcomeReading> {
   const client = new HevyClient(env, userId);
   const user = await db(getUser(env, userId));
   const unit = user?.weight_unit === "lbs" ? "lbs" : "kg";
   const routines = await client.getRoutines();
-  if ((await db(countEquipment(env, userId))) === 0) await guessAndSaveGym(env, userId, client, routines, unit);
   const latest = await latestWorkouts(client);
+
+  const titles = templateTitles(routines);
+  let gym = await db(listEquipment(env, userId));
+  let mapped = new Set(gym.mappings.map((m) => m.exercise_template_id));
+  const unmapped = [...titles.keys()].filter((t) => !mapped.has(t));
+  if (unmapped.length > 0) {
+    const cache = await db(getWelcomeCache(env, userId));
+    const missing = unmapped.filter((t) => !cache.has(t));
+    if (missing.length > 0) await fillCache(env, userId, client, titles, missing);
+    const after = missing.length > 0 ? await db(getWelcomeCache(env, userId)) : cache;
+    const done = unmapped.filter((t) => after.has(t)).length;
+    if (done < unmapped.length) return { status: "reading", done, total: unmapped.length };
+    await guessFromCache(env, userId, unmapped, after, titles, unit);
+    gym = await db(listEquipment(env, userId));
+    mapped = new Set(gym.mappings.map((m) => m.exercise_template_id));
+  }
 
   const out: WelcomeRoutine[] = [];
   for (const r of routines) {
     const w = latest.get(r.id);
-    const unmanaged: UnmanagedExercise[] = [];
-    r.exercises.forEach((ex, position) => {
-      const why = whyUnmanaged(ex);
-      if (why) unmanaged.push({ position, title: ex.title, why });
-    });
+    const card = w ? await db(getChangeForWorkout(env, userId, w.id)) : null;
+    const alreadyApplied = card !== null && card.applied_at !== null;
+    let changes: ExerciseChange[] = [];
+    if (alreadyApplied) changes = JSON.parse(card!.items_json) as ExerciseChange[];
+    else if (w) changes = (await computeChanges(env, userId, r, w)).changes;
+
+    const base = unmanagedOf(r, mapped);
+    // What Turn on would do for exercises that only lack a range: same helper as the PUT uses.
+    const rangePositions = base.filter((u) => u.why === "noRange").map((u) => u.position);
+    let withRange: ExerciseChange[] = [];
+    if (w && !alreadyApplied && rangePositions.length > 0) {
+      const applied = withDefaultRangeApplied(r, rangePositions);
+      if (applied.touched) withRange = (await computeChanges(env, userId, applied.routine, w)).changes;
+    }
     out.push({
       id: r.id,
       title: r.title,
       enabledByDefault: true,
       latestWorkout: w ? { id: w.id, startTime: w.start_time } : null,
-      changes: w ? (await computeChanges(env, userId, r, w)).changes : [],
-      unmanaged,
+      alreadyApplied,
+      changes,
+      unmanaged: base.map((u) => ({ ...u, changeWithDefaultRange: u.why === "noRange" ? (withRange.find((c) => c.position === u.position) ?? null) : null })),
     });
   }
-  return { weightUnit: unit, equipment: await loadGym(env, userId), routines: out };
+  return { status: "ready", weightUnit: unit, equipment: await loadGym(env, userId), routines: out };
 }
 
-export type TurnOnInput = { routineIds: string[]; defaultRangeFor: { routineId: string; position: number }[] };
+export type TurnOnInput = { routineIds: string[]; defaultRangeFor: { routineId: string; position: number }[]; settled?: string[] };
 
 /**
  * Turn on. The managed rows are written first (the webhook path and applyForRoutine both need
@@ -169,12 +243,34 @@ export async function turnOn(env: Env, userId: string, input: TurnOnInput): Prom
   if (chosen.length === 0) return [];
   const latest = await latestWorkouts(client);
 
+  const settled = new Set(input.settled ?? []);
   const results: TurnOnResult[] = [];
+  let hevyRoutines = 0; // routines that cost Hevy requests in this call
   for (const id of chosen) {
+    if (settled.has(id)) continue; // the client already has a final answer for it
     const title = all.get(id)!.title;
     const positions = input.defaultRangeFor.filter((d) => d.routineId === id).map((d) => d.position);
+    const workout = latest.get(id);
     try {
-      const r = await withRoutineLease(env, userId, id, () => turnOnRoutine(env, userId, client, id, positions, latest.get(id)));
+      // Free answers that need no Hevy request: nothing to do, or the workout's card is already applied.
+      if (positions.length === 0) {
+        if (!workout) {
+          results.push({ routineId: id, title, status: "no_workout", changes: [] });
+          continue;
+        }
+        const card = await db(getChangeForWorkout(env, userId, workout.id));
+        if (card && card.applied_at !== null) {
+          const changes = JSON.parse(card.items_json) as ExerciseChange[];
+          results.push({ routineId: id, title, status: changes.some(isMaterial) ? "applied" : "unchanged", changes });
+          continue;
+        }
+      }
+      if (hevyRoutines >= ROUTINES_PER_TURN_ON) {
+        results.push({ routineId: id, title, status: "retry", changes: [] });
+        continue;
+      }
+      hevyRoutines++;
+      const r = await withRoutineLease(env, userId, id, () => turnOnRoutine(env, userId, client, id, positions, workout));
       results.push({ routineId: id, title, ...r });
     } catch (e) {
       if (e instanceof RevokedError) throw e;

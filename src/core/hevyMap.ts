@@ -165,24 +165,27 @@ export function applyChanges(routine: HevyRoutine, changes: ExerciseChange[]): P
 export const DEFAULT_REP_RANGE = { start: 8, end: 12 };
 
 /**
- * PUT body that only adds DEFAULT_REP_RANGE to the working sets of `positions` that lack a range
- * (and only where the exercise has a weighted working set). Everything else, notes included, is
- * copied as it was. null when there is nothing to set.
+ * Copy of `routine` where the working sets of `positions` that have a weight but no rep range
+ * got DEFAULT_REP_RANGE. Shared by the preview (in memory) and Turn on (the PUT body).
  */
-export function withDefaultRange(routine: HevyRoutine, positions: number[]): PutRoutineBody | null {
-  const body = applyChanges(routine, []);
+export function withDefaultRangeApplied(routine: HevyRoutine, positions: number[]): { routine: HevyRoutine; touched: boolean } {
+  const copy = JSON.parse(JSON.stringify(routine)) as HevyRoutine;
   let touched = false;
   for (const pos of new Set(positions)) {
-    const src = routine.exercises[pos];
-    const dst = body.routine.exercises[pos];
-    if (!src || !dst) continue;
-    if (!src.sets.some((s) => isWorking(s.type) && s.weight_kg !== null)) continue;
-    src.sets.forEach((s, i) => {
+    const ex = copy.exercises[pos];
+    if (!ex || !ex.sets.some((s) => isWorking(s.type) && s.weight_kg !== null)) continue;
+    for (const s of ex.sets) {
       if (isWorking(s.type) && (s.rep_range?.start == null || s.rep_range?.end == null)) {
-        dst.sets[i].rep_range = { ...DEFAULT_REP_RANGE };
+        s.rep_range = { ...DEFAULT_REP_RANGE };
         touched = true;
       }
-    });
+    }
   }
-  return touched ? body : null;
+  return { routine: copy, touched };
+}
+
+/** PUT body that only adds the default range (everything else copied); null when nothing to set. */
+export function withDefaultRange(routine: HevyRoutine, positions: number[]): PutRoutineBody | null {
+  const r = withDefaultRangeApplied(routine, positions);
+  return r.touched ? applyChanges(r.routine, []) : null;
 }

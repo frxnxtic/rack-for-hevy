@@ -185,8 +185,15 @@ export async function computeChanges(env: Env, userId: string, routine: HevyRout
   const states = await db(getProgressStates(env, userId, routine.id));
 
   const changes: ExerciseChange[] = [];
+  // One parsed object per equipment row, so loads() is computed once per piece of equipment.
+  const specs = new Map<string, EquipmentSpec | null>();
+  const specOf = (json: string | undefined): EquipmentSpec | null => {
+    if (!json) return null;
+    if (!specs.has(json)) specs.set(json, parseSpec(json));
+    return specs.get(json)!;
+  };
   routine.exercises.forEach((ex, position) => {
-    const spec = parseSpec(equipment.get(ex.exercise_template_id));
+    const spec = specOf(equipment.get(ex.exercise_template_id));
     if (!spec) return; // no equipment mapping: not managed
     // State of a different exercise at this position (routine was edited) does not carry over.
     const row = states.get(position);

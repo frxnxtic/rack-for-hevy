@@ -8,7 +8,7 @@ export const USER = "u-api";
 export const COOKIE = "rack_session=sess-api";
 const API = "https://api.hevyapp.com/v1";
 
-export const TABLES = ["changes", "events", "progress_state", "managed_routines", "exercise_equipment", "equipment", "sessions", "users"];
+export const TABLES = ["changes", "events", "progress_state", "managed_routines", "exercise_equipment", "equipment", "welcome_cache", "sessions", "users"];
 
 /** Clean slate: one user with a live session and no gym. */
 export async function seedApi(opts: { unit?: "kg" | "lbs" } = {}) {
@@ -84,9 +84,11 @@ export function fakeHevyWorld(opts: { routines?: HevyRoutine[]; workouts?: HevyW
     }
     const tm = path.match(/^\/exercise_templates\/(.+)$/);
     if (tm && TEMPLATES[tm[1]]) return json({ id: tm[1], type: "weight_reps", ...TEMPLATES[tm[1]] });
+    if (tm && tm[1].startsWith("TPL-N")) return json({ id: tm[1], type: "weight_reps", title: `Ex ${tm[1]}`, equipment: "machine" });
+    if (tm && tm[1] === "TPL-GONE") return json({}, 404);
     const hm = path.match(/^\/exercise_history\/(.+)$/);
     if (hm) {
-      const rows: HevyHistoryEntry[] = (HISTORY_KG[hm[1]] ?? []).map((kg) => ({
+      const rows: HevyHistoryEntry[] = (HISTORY_KG[hm[1]] ?? (hm[1].startsWith("TPL-N") ? [20, 30, 40] : [])).map((kg) => ({
         workout_id: "x", workout_title: "x", workout_start_time: "", workout_end_time: "", exercise_template_id: hm[1],
         weight_kg: kg, reps: 10, distance_meters: null, duration_seconds: null, rpe: null, custom_metric: null, set_type: "normal",
       }));

@@ -39,7 +39,7 @@ export async function createSession(env: Env, id: string, userId: string, expire
 
 /** Removes every row of the user in every table (disconnect / revoked access). */
 export async function deleteUser(env: Env, userId: string): Promise<void> {
-  const tables = ["changes", "events", "progress_state", "managed_routines", "exercise_equipment", "equipment", "sessions", "users"];
+  const tables = ["changes", "events", "progress_state", "managed_routines", "exercise_equipment", "equipment", "welcome_cache", "sessions", "users"];
   await env.DB.batch(tables.map((t) => env.DB.prepare(`DELETE FROM ${t} WHERE hevy_user_id = ?`).bind(userId)));
 }
 
@@ -348,4 +348,23 @@ export async function liveChangesSince(env: Env, userId: string, routineId: stri
      WHERE hevy_user_id = ? AND routine_id = ? AND created_at >= ? AND applied_at IS NOT NULL AND undone_at IS NULL`,
   ).bind(userId, routineId, since).all<{ created_at: number; items_json: string }>();
   return r.results;
+}
+
+// ---- Welcome cache (resumable first read) ----
+
+export type CacheRow = { template_id: string; title: string | null; equipment: string | null; weights_json: string };
+
+export async function getWelcomeCache(env: Env, userId: string): Promise<Map<string, CacheRow>> {
+  const r = await env.DB.prepare("SELECT template_id, title, equipment, weights_json FROM welcome_cache WHERE hevy_user_id = ?").bind(userId).all<CacheRow>();
+  return new Map(r.results.map((x) => [x.template_id, x]));
+}
+
+export function putWelcomeCacheStmt(env: Env, userId: string, row: CacheRow): D1PreparedStatement {
+  return env.DB.prepare(
+    "INSERT OR REPLACE INTO welcome_cache (hevy_user_id, template_id, title, equipment, weights_json, fetched_at) VALUES (?, ?, ?, ?, ?, ?)",
+  ).bind(userId, row.template_id, row.title, row.equipment, row.weights_json, Date.now());
+}
+
+export function deleteWelcomeCacheStmt(env: Env, userId: string, templateId: string): D1PreparedStatement {
+  return env.DB.prepare("DELETE FROM welcome_cache WHERE hevy_user_id = ? AND template_id = ?").bind(userId, templateId);
 }

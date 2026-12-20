@@ -27,8 +27,19 @@ function plateSums(plates: PlatePair[]): Grams[] {
   return [...sums];
 }
 
-/** Every settable weight, ascending, no duplicates. */
+const loadsCache = new WeakMap<EquipmentSpec, Grams[]>();
+
+/** Every settable weight, ascending, no duplicates. Memoised per spec object (specs are never mutated). */
 export function loads(spec: EquipmentSpec): Grams[] {
+  let out = loadsCache.get(spec);
+  if (!out) {
+    out = computeLoads(spec);
+    loadsCache.set(spec, out);
+  }
+  return out;
+}
+
+function computeLoads(spec: EquipmentSpec): Grams[] {
   const k = spec.kind;
   let raw: Grams[];
   switch (k.type) {

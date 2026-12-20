@@ -90,6 +90,7 @@ describe("POST /api/disconnect", () => {
     await req("/api/welcome");
     await req("/api/welcome/turn-on", { method: "POST", body: { routineIds: ["r-pull-1"], defaultRangeFor: [] } });
     await env.DB.prepare("INSERT INTO events (workout_id, hevy_user_id, status, attempts, received_at) VALUES ('w', ?, 'done', 0, 1)").bind(USER).run();
+    await env.DB.prepare("INSERT OR REPLACE INTO welcome_cache (hevy_user_id, template_id, title, equipment, weights_json, fetched_at) VALUES (?, 'T', 't', 'machine', '[]', 1)").bind(USER).run();
     const keep = await otherUser();
     expect(keep).toBeTruthy();
 
