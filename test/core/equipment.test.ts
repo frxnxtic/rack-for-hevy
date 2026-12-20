@@ -132,6 +132,12 @@ describe("learnWeight", () => {
     expect(learnWeight({ kind: { type: "barbell", bar: 20000, plates: [{ weight: 20000, pairs: 1 }] } }, 81000)).toBeNull();
     expect(learnWeight({ kind: { type: "plateLoaded", base: 0, plates: [{ weight: 20000, pairs: 1 }], perSide: true } }, 33000)).toBeNull();
   });
+  it("first weighted set on bodyweight with no add-ons is learned, not treated as a typo", () => {
+    const bw = learnWeight({ kind: { type: "bodyweight", addOns: [] } }, 10000, 0);
+    expect(bw && bw.kind.type === "bodyweight" && bw.kind.addOns).toEqual([10000]);
+    // with a basis, a 10× jump is still a typo
+    expect(learnWeight(stack, 860000, 86000)).toBeNull();
+  });
   it("tolerance is 10 g: lb rounding makes no near-duplicate rung", () => {
     const lbStack: EquipmentSpec = { kind: { type: "machineStack", weights: [45360] } };
     expect(learnWeight(lbStack, 45359)).toBeNull();

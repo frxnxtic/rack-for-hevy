@@ -98,7 +98,9 @@ export function reaches(spec: EquipmentSpec, weight: Grams): boolean {
 /** A likely typo: more than 2x the planned weight and more than 1.5x the top rung. */
 export function implausibleWeight(spec: EquipmentSpec, weight: Grams, planned: Grams): boolean {
   const top = Math.max(0, ...loads(spec));
-  return weight > 2 * planned && weight > 1.5 * top;
+  // With no basis at all (first weighted set on bodyweight), nothing looks like a typo.
+  if (planned <= 0 && top <= 0) return false;
+  return (planned <= 0 || weight > 2 * planned) && (top <= 0 || weight > 1.5 * top);
 }
 
 /**
