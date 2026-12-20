@@ -53,11 +53,12 @@ oauth.get("/callback", async (c) => {
     access_token?: string;
     refresh_token?: string;
     expires_in?: number;
-    user_id?: string;
+    user_id?: string | number;
     username?: string;
   };
   if (!tok.access_token || !tok.refresh_token || !tok.user_id) return c.text("Could not connect to Hevy", 502);
 
+  const userId = String(tok.user_id);
   let weightUnit = "kg";
   try {
     weightUnit = (await getUserInfoWithToken(tok.access_token)).weight_unit === "lbs" ? "lbs" : "kg";
@@ -66,7 +67,7 @@ oauth.get("/callback", async (c) => {
   }
 
   await upsertUser(c.env, {
-    userId: tok.user_id,
+    userId,
     username: tok.username ?? "",
     weightUnit,
     accessEnc: await encrypt(tok.access_token, c.env.TOKEN_KEY),
@@ -75,7 +76,7 @@ oauth.get("/callback", async (c) => {
   });
 
   const sessionId = randomToken(32);
-  await createSession(c.env, sessionId, tok.user_id, Date.now() + SESSION_SECONDS * 1000);
+  await createSession(c.env, sessionId, userId, Date.now() + SESSION_SECONDS * 1000);
   setCookie(c, SESSION_COOKIE, sessionId, {
     httpOnly: true,
     secure: true,

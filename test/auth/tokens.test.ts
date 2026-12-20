@@ -1,11 +1,14 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { env } from "cloudflare:test";
 import { decrypt } from "../../src/auth/crypto";
-import { getAccessToken, RevokedError } from "../../src/auth/tokens";
+import { getAccessToken, RefreshUnavailableError, RevokedError } from "../../src/auth/tokens";
 import { json, seedUser, stubFetch } from "../helpers";
 
 let restore: (() => void) | undefined;
-afterEach(() => restore?.());
+afterEach(() => {
+  restore?.();
+  restore = undefined;
+});
 
 const tokenCalls = (calls: { url: string; body: string }[]) => calls.filter((c) => c.url === "https://hevy.com/api/token");
 
@@ -53,7 +56,7 @@ describe("getAccessToken", () => {
     const uid = await seedUser({ lockUntil: Date.now() + 15_000 });
     const s = stubFetch(() => json({}, 500));
     restore = s.restore;
-    setTimeout(async () => {
+    const timer = setTimeout(async () => {
       const { encrypt } = await import("../../src/auth/crypto");
       await env.DB.prepare(
         "UPDATE users SET access_enc = ?, access_expires_at = ?, refresh_lock_until = NULL WHERE hevy_user_id = ?",
@@ -61,8 +64,12 @@ describe("getAccessToken", () => {
         .bind(await encrypt("a-by-other", env.TOKEN_KEY), Date.now() + 3_600_000, uid)
         .run();
     }, 450);
-    expect(await getAccessToken(env, uid)).toBe("a-by-other");
-    expect(tokenCalls(s.calls)).toHaveLength(0);
+    try {
+      expect(await getAccessToken(env, uid)).toBe("a-by-other");
+      expect(tokenCalls(s.calls)).toHaveLength(0);
+    } finally {
+      clearTimeout(timer);
+    }
   });
 
   it("takes over an expired lease", async () => {
@@ -104,6 +111,51 @@ describe("getAccessToken", () => {
     restore = s.restore;
     await expect(getAccessToken(env, uid)).rejects.not.toBeInstanceOf(RevokedError);
     const row = await env.DB.prepare("SELECT refresh_lock_until FROM users WHERE hevy_user_id = ?").bind(uid).first<any>();
+    expect(row.refresh_lock_until).toBeNull();
+  });
+
+  it("a refresh timeout keeps the user and releases the lease (retryable error)", async () => {
+    const uid = await seedUser({});
+    const s = stubFetch(() => {
+      throw new DOMException("timed out", "TimeoutError");
+    });
+    restore = s.restore;
+    await expect(getAccessToken(env, uid)).rejects.toBeInstanceOf(RefreshUnavailableError);
+    const row = await env.DB.prepare("SELECT * FROM users WHERE hevy_user_id = ?").bind(uid).first<any>();
+    expect(row).not.toBeNull();
+    expect(row.refresh_lock_until).toBeNull();
+    expect(row.refresh_lock_owner).toBeNull();
+  });
+
+  it("a stalled refresh overtaken after lease expiry does not delete the user and ends with the latest tokens", async () => {
+    const uid = await seedUser({ refresh: "R1" });
+    let gate!: () => void;
+    const held = new Promise<void>((r) => (gate = r));
+    let n = 0;
+    const s = stubFetch(async () => {
+      n++;
+      if (n === 1) {
+        await held; // A stalls
+        return json({ access_token: "A2", refresh_token: "R2", expires_in: 3600 });
+      }
+      // B presents R1, which Hevy already rotated once A completes.
+      await new Promise((r) => setTimeout(r, 150));
+      return json({ error: "invalid_grant" }, 400);
+    });
+    restore = s.restore;
+    const a = getAccessToken(env, uid);
+    await new Promise((r) => setTimeout(r, 50));
+    // Simulate lease expiry while A is still stalled.
+    await env.DB.prepare("UPDATE users SET refresh_lock_until = ? WHERE hevy_user_id = ?").bind(Date.now() - 1, uid).run();
+    const b = getAccessToken(env, uid);
+    await new Promise((r) => setTimeout(r, 50));
+    gate();
+    expect(await a).toBe("A2");
+    expect(await b).toBe("A2");
+    const row = await env.DB.prepare("SELECT * FROM users WHERE hevy_user_id = ?").bind(uid).first<any>();
+    expect(row).not.toBeNull();
+    expect(await decrypt(row.refresh_enc, env.TOKEN_KEY)).toBe("R2");
+    expect(await decrypt(row.access_enc, env.TOKEN_KEY)).toBe("A2");
     expect(row.refresh_lock_until).toBeNull();
   });
 });

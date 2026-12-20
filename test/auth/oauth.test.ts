@@ -5,7 +5,10 @@ import { decrypt, hmacHex } from "../../src/auth/crypto";
 import { json, stubFetch } from "../helpers";
 
 let restore: (() => void) | undefined;
-afterEach(() => restore?.());
+afterEach(() => {
+  restore?.();
+  restore = undefined;
+});
 
 const BASE = "https://rack.test";
 const req = (path: string, cookie?: string) =>
@@ -65,9 +68,9 @@ describe("GET /oauth/callback", () => {
     const { cookie, state } = await start();
     const s = stubFetch((c) => {
       if (c.url === "https://hevy.com/api/token")
-        return json({ access_token: "ACC-123", refresh_token: "REF-456", expires_in: 3600, user_id: "hu-1", username: "lifter" });
+        return json({ access_token: "ACC-123", refresh_token: "REF-456", expires_in: 3600, user_id: 12345, username: "lifter" });
       if (c.url === "https://api.hevyapp.com/v1/user/info")
-        return json({ data: { id: "hu-1", username: "lifter", weight_unit: "lbs" } });
+        return json({ data: { id: "12345", username: "lifter", weight_unit: "lbs" } });
       return json({}, 404);
     });
     restore = s.restore;
@@ -82,7 +85,7 @@ describe("GET /oauth/callback", () => {
     expect(form.get("client_secret")).toBe("test-client-secret");
     expect(s.calls[1]!.headers.get("authorization")).toBe("Bearer ACC-123");
 
-    const row = await env.DB.prepare("SELECT * FROM users WHERE hevy_user_id = 'hu-1'").first<any>();
+    const row = await env.DB.prepare("SELECT * FROM users WHERE hevy_user_id = '12345'").first<any>();
     expect(row.username).toBe("lifter");
     expect(row.weight_unit).toBe("lbs");
     expect(JSON.stringify(row)).not.toContain("ACC-123");
@@ -100,7 +103,7 @@ describe("GET /oauth/callback", () => {
     expect(sc).not.toContain("ACC-123");
     const sid = /rack_session=([^;]+)/.exec(sc)![1]!;
     const sess = await env.DB.prepare("SELECT * FROM sessions WHERE id = ?").bind(sid).first<any>();
-    expect(sess.hevy_user_id).toBe("hu-1");
+    expect(sess.hevy_user_id).toBe("12345");
     expect(sess.expires_at).toBeGreaterThan(Date.now() + 29 * 86_400_000);
   });
 

@@ -5,7 +5,10 @@ import { RevokedError } from "../../src/auth/tokens";
 import { json, seedUser, stubFetch } from "../helpers";
 
 let restore: (() => void) | undefined;
-afterEach(() => restore?.());
+afterEach(() => {
+  restore?.();
+  restore = undefined;
+});
 const fresh = () => Date.now() + 3_600_000;
 
 describe("HevyClient", () => {
@@ -46,6 +49,37 @@ describe("HevyClient", () => {
     restore = s.restore;
     const all = await new HevyClient(env, uid).getRoutines();
     expect(all.map((r) => r.id)).toEqual(["r1", "r2"]);
+  });
+
+  it("getRoutines terminates when page_count is missing (empty page) and caps pages", async () => {
+    const uid = await seedUser({ expiresAt: fresh() });
+    let s = stubFetch((c) => {
+      const page = Number(new URL(c.url).searchParams.get("page"));
+      return json({ routines: page === 1 ? [{ id: "r1" }] : [] });
+    });
+    restore = s.restore;
+    expect((await new HevyClient(env, uid).getRoutines()).map((r) => r.id)).toEqual(["r1"]);
+    s.restore();
+    s = stubFetch((c) => json({ page_count: "bogus", routines: [{ id: c.url }] }));
+    restore = s.restore;
+    expect(await new HevyClient(env, uid).getRoutines()).toHaveLength(1);
+    s.restore();
+    s = stubFetch((c) => json({ page_count: 9999, routines: [{ id: c.url }] }));
+    restore = s.restore;
+    expect(await new HevyClient(env, uid).getRoutines()).toHaveLength(50);
+  });
+
+  it("API requests carry an abort signal", async () => {
+    const uid = await seedUser({ expiresAt: fresh() });
+    let signal: AbortSignal | undefined;
+    const original = globalThis.fetch;
+    globalThis.fetch = (async (_i: RequestInfo | URL, init?: RequestInit) => {
+      signal = init?.signal ?? undefined;
+      return json({ id: "w1" });
+    }) as typeof fetch;
+    restore = () => void (globalThis.fetch = original);
+    await new HevyClient(env, uid).getWorkout("w1");
+    expect(signal).toBeDefined();
   });
 
   it("putRoutine sends JSON body with PUT", async () => {

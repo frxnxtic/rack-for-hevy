@@ -10,6 +10,8 @@ import type {
 } from "./types";
 
 const API = "https://api.hevyapp.com";
+const TIMEOUT_MS = 10_000;
+const MAX_PAGES = 50;
 
 export class RateLimitedError extends Error {
   constructor(public retryAfterSeconds: number | null) {
@@ -28,7 +30,10 @@ export class HevyApiError extends Error {
 
 /** Used by the OAuth callback, before the user row exists. */
 export async function getUserInfoWithToken(accessToken: string): Promise<HevyUserInfo> {
-  const res = await fetch(`${API}/v1/user/info`, { headers: { authorization: `Bearer ${accessToken}` } });
+  const res = await fetch(`${API}/v1/user/info`, {
+    headers: { authorization: `Bearer ${accessToken}` },
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  });
   if (!res.ok) throw new HevyApiError(res.status);
   return ((await res.json()) as { data: HevyUserInfo }).data;
 }
@@ -49,6 +54,7 @@ export class HevyClient {
           ...(init.body !== undefined ? { "content-type": "application/json" } : {}),
         },
         body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+        signal: AbortSignal.timeout(TIMEOUT_MS),
       });
       if (res.status === 429) {
         const ra = Number(res.headers.get("retry-after"));
@@ -75,13 +81,15 @@ export class HevyClient {
   /** All routines, following pagination (max page size is 10). */
   async getRoutines(): Promise<HevyRoutine[]> {
     const out: HevyRoutine[] = [];
-    for (let page = 1; ; page++) {
+    for (let page = 1; page <= MAX_PAGES; page++) {
       const r = await this.request<{ page_count: number; routines: HevyRoutine[] }>(
         `/v1/routines?page=${page}&pageSize=10`,
       );
-      out.push(...r.routines);
-      if (page >= r.page_count) return out;
+      const items = Array.isArray(r.routines) ? r.routines : [];
+      out.push(...items);
+      if (items.length === 0 || !(Number(r.page_count) > page)) break;
     }
+    return out;
   }
 
   getWorkout(id: string): Promise<HevyWorkout> {

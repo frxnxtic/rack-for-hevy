@@ -25,7 +25,7 @@ export async function upsertUser(
      ON CONFLICT(hevy_user_id) DO UPDATE SET
        username = excluded.username, weight_unit = excluded.weight_unit,
        access_enc = excluded.access_enc, refresh_enc = excluded.refresh_enc,
-       access_expires_at = excluded.access_expires_at, refresh_lock_until = NULL`,
+       access_expires_at = excluded.access_expires_at, refresh_lock_until = NULL, refresh_lock_owner = NULL`,
   )
     .bind(u.userId, u.username, u.weightUnit, u.accessEnc, u.refreshEnc, u.accessExpiresAt, Date.now())
     .run();
