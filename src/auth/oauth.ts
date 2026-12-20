@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import type { Env } from "../env";
-import { createSession, upsertUser } from "../db/repo";
+import { createSession, hasManagedRoutines, upsertUser } from "../db/repo";
 import { getUserInfoWithToken } from "../hevy/client";
 import { encrypt, randomToken, signValue, verifySigned } from "./crypto";
 
@@ -27,15 +27,20 @@ oauth.get("/start", async (c) => {
   return c.redirect(url.toString(), 302);
 });
 
+/** Every failure of the callback lands on the landing page, which explains it (`?error=1`). */
+const FAILED = "/?error=1";
+
 oauth.get("/callback", async (c) => {
   const expected = await verifySigned(getCookie(c, STATE_COOKIE), c.env.SESSION_KEY);
   const state = c.req.query("state");
   deleteCookie(c, STATE_COOKIE, { path: "/oauth", secure: true });
-  if (!expected || !state || state !== expected) return c.text("Invalid state", 400);
+  if (!expected || !state || state !== expected) return c.redirect(FAILED, 302);
 
-  if (c.req.query("error") === "access_denied") return c.redirect("/?denied=1", 302);
+  const error = c.req.query("error");
+  if (error === "access_denied") return c.redirect("/?denied=1", 302);
+  if (error !== undefined) return c.redirect(FAILED, 302);
   const code = c.req.query("code");
-  if (!code) return c.text("Missing code", 400);
+  if (!code) return c.redirect(FAILED, 302);
 
   const tokenRes = await fetch("https://hevy.com/api/token", {
     method: "POST",
@@ -47,36 +52,41 @@ oauth.get("/callback", async (c) => {
       client_secret: c.env.HEVY_CLIENT_SECRET,
       redirect_uri: `${c.env.APP_URL}/oauth/callback`,
     }),
-  });
-  if (!tokenRes.ok) return c.text("Could not connect to Hevy", 502);
-  const tok = (await tokenRes.json()) as {
+  }).catch(() => null);
+  if (!tokenRes?.ok) return c.redirect(FAILED, 302);
+  const tok = (await tokenRes.json().catch(() => ({}))) as {
     access_token?: string;
     refresh_token?: string;
     expires_in?: number;
     user_id?: string | number;
     username?: string;
   };
-  if (!tok.access_token || !tok.refresh_token || !tok.user_id) return c.text("Could not connect to Hevy", 502);
+  if (!tok.access_token || !tok.refresh_token || !tok.user_id) return c.redirect(FAILED, 302);
 
   const userId = String(tok.user_id);
   let weightUnit = "kg";
   try {
     weightUnit = (await getUserInfoWithToken(tok.access_token)).weight_unit === "lbs" ? "lbs" : "kg";
   } catch {
-    return c.text("Could not read your Hevy profile", 502);
+    return c.redirect(FAILED, 302);
   }
 
-  await upsertUser(c.env, {
-    userId,
-    username: tok.username ?? "",
-    weightUnit,
-    accessEnc: await encrypt(tok.access_token, c.env.TOKEN_KEY),
-    refreshEnc: await encrypt(tok.refresh_token, c.env.TOKEN_KEY),
-    accessExpiresAt: Date.now() + (tok.expires_in ?? 3600) * 1000,
-  });
-
   const sessionId = randomToken(32);
-  await createSession(c.env, sessionId, userId, Date.now() + SESSION_SECONDS * 1000);
+  let returning: boolean;
+  try {
+    await upsertUser(c.env, {
+      userId,
+      username: tok.username ?? "",
+      weightUnit,
+      accessEnc: await encrypt(tok.access_token, c.env.TOKEN_KEY),
+      refreshEnc: await encrypt(tok.refresh_token, c.env.TOKEN_KEY),
+      accessExpiresAt: Date.now() + (tok.expires_in ?? 3600) * 1000,
+    });
+    await createSession(c.env, sessionId, userId, Date.now() + SESSION_SECONDS * 1000);
+    returning = await hasManagedRoutines(c.env, userId);
+  } catch {
+    return c.redirect(FAILED, 302);
+  }
   setCookie(c, SESSION_COOKIE, sessionId, {
     httpOnly: true,
     secure: true,
@@ -84,5 +94,6 @@ oauth.get("/callback", async (c) => {
     maxAge: SESSION_SECONDS,
     path: "/",
   });
-  return c.redirect("/app/welcome", 302);
+  // I3: returning users (any managed routine) go straight to their changes; first-timers to the welcome.
+  return c.redirect(returning ? "/app" : "/app/welcome", 302);
 });

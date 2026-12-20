@@ -39,19 +39,53 @@ describe("GET /oauth/start", () => {
 });
 
 describe("GET /oauth/callback", () => {
-  it("rejects a wrong state with 400", async () => {
+  const toError = (res: Response) => {
+    expect(res.status).toBe(302);
+    expect(res.headers.get("location")).toBe("/?error=1");
+  };
+  it("a wrong state redirects to /?error=1", async () => {
     const { cookie } = await start();
-    const res = await req("/oauth/callback?code=c&state=wrong", cookie);
-    expect(res.status).toBe(400);
+    toError(await req("/oauth/callback?code=c&state=wrong", cookie));
   });
-  it("rejects a missing cookie with 400", async () => {
+  it("a missing cookie redirects to /?error=1", async () => {
     const { state } = await start();
-    expect((await req(`/oauth/callback?code=c&state=${state}`)).status).toBe(400);
+    toError(await req(`/oauth/callback?code=c&state=${state}`));
   });
-  it("rejects a forged cookie signature with 400", async () => {
+  it("a forged cookie signature redirects to /?error=1", async () => {
     const { state } = await start();
     const forged = `rack_oauth_state=${state}.${"0".repeat(64)}`;
-    expect((await req(`/oauth/callback?code=c&state=${state}`, forged)).status).toBe(400);
+    toError(await req(`/oauth/callback?code=c&state=${state}`, forged));
+  });
+  it("an error other than access_denied, or no code, redirects to /?error=1 without calling Hevy", async () => {
+    const s = stubFetch(() => json({}, 500));
+    restore = s.restore;
+    let { cookie, state } = await start();
+    toError(await req(`/oauth/callback?error=server_error&state=${state}`, cookie));
+    ({ cookie, state } = await start());
+    toError(await req(`/oauth/callback?state=${state}`, cookie));
+    expect(s.calls).toHaveLength(0);
+  });
+  it("a failed profile read redirects to /?error=1", async () => {
+    const { cookie, state } = await start();
+    const s = stubFetch((c) =>
+      c.url === "https://hevy.com/api/token" ? json({ access_token: "A", refresh_token: "R", user_id: 9 }) : json({}, 500),
+    );
+    restore = s.restore;
+    toError(await req(`/oauth/callback?code=x&state=${state}`, cookie));
+  });
+  it("a returning user (with managed routines) lands on /app, not the welcome", async () => {
+    await env.DB.prepare("DELETE FROM managed_routines").run();
+    await env.DB.prepare("INSERT INTO managed_routines (hevy_user_id, routine_id, enabled) VALUES ('777', 'r1', 1)").run();
+    const { cookie, state } = await start();
+    const s = stubFetch((c) => {
+      if (c.url === "https://hevy.com/api/token") return json({ access_token: "A", refresh_token: "R", user_id: 777, username: "back" });
+      return json({ data: { id: "777", username: "back", weight_unit: "kg" } });
+    });
+    restore = s.restore;
+    const res = await req(`/oauth/callback?code=x&state=${state}`, cookie);
+    expect(res.status).toBe(302);
+    expect(res.headers.get("location")).toBe("/app");
+    await env.DB.prepare("DELETE FROM managed_routines").run();
   });
   it("access_denied redirects to /?denied=1 without calling Hevy", async () => {
     const { cookie, state } = await start();
@@ -107,13 +141,13 @@ describe("GET /oauth/callback", () => {
     expect(sess.expires_at).toBeGreaterThan(Date.now() + 29 * 86_400_000);
   });
 
-  it("a failed code exchange returns 502 and creates nothing", async () => {
+  it("a failed code exchange redirects to /?error=1 and creates nothing", async () => {
     await env.DB.prepare("DELETE FROM users").run();
     const { cookie, state } = await start();
     const s = stubFetch(() => json({ error: "invalid_grant" }, 400));
     restore = s.restore;
     const res = await req(`/oauth/callback?code=bad&state=${state}`, cookie);
-    expect(res.status).toBe(502);
+    toError(res);
     expect(await res.text()).not.toContain("invalid_grant");
     const n = await env.DB.prepare("SELECT COUNT(*) AS n FROM users").first<any>();
     expect(n.n).toBe(0);

@@ -110,6 +110,25 @@ describe("GET /api/welcome", () => {
     ]);
   });
 
+  it("returning users see their saved switches as enabledByDefault (I3)", async () => {
+    const h = fakeHevyWorld({ routines: [pullRoutine(), legRoutine()], workouts: [pullWorkout(), legWorkout()] });
+    restore = h.restore;
+    await env.DB.prepare("INSERT INTO managed_routines (hevy_user_id, routine_id, enabled) VALUES (?, 'r-pull-1', 0)").bind(USER).run();
+    await env.DB.prepare("INSERT INTO managed_routines (hevy_user_id, routine_id, enabled) VALUES (?, 'r-leg-1', 1)").bind(USER).run();
+    const body = (await (await req("/api/welcome")).json()) as any;
+    expect(body.routines.map((r: any) => [r.id, r.enabledByDefault])).toEqual([["r-pull-1", false], ["r-leg-1", true]]);
+  });
+
+  it("a routine new to a returning user is not pre-checked; first-time users get all checked", async () => {
+    const h = fakeHevyWorld({ routines: [pullRoutine(), legRoutine()], workouts: [pullWorkout(), legWorkout()] });
+    restore = h.restore;
+    const first = (await (await req("/api/welcome")).json()) as any;
+    expect(first.routines.map((r: any) => r.enabledByDefault)).toEqual([true, true]);
+    await env.DB.prepare("INSERT INTO managed_routines (hevy_user_id, routine_id, enabled) VALUES (?, 'r-pull-1', 1)").bind(USER).run();
+    const again = (await (await req("/api/welcome")).json()) as any;
+    expect(again.routines.map((r: any) => r.enabledByDefault)).toEqual([true, false]);
+  });
+
   it("a routine without a workout has no changes", async () => {
     const h = fakeHevyWorld({ workouts: [] });
     restore = h.restore;
