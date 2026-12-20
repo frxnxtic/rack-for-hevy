@@ -132,14 +132,15 @@ export function Welcome() {
   const ready = data?.status === "ready" ? (data as Ready) : null;
   const chosen = useMemo(() => (ready ? ready.routines.filter((r) => enabled[r.id]).map((r) => r.id) : []), [ready, enabled]);
 
-  /** Runs Turn on until every chosen routine has a final answer (or rounds run out). Failed ones are asked again. */
+  /** Runs Turn on until every chosen routine has a final answer (or rounds run out). */
   const turnOn = async () => {
     if (!ready) return;
     setBusy(true);
     setError(null);
     const defaultRangeFor = chosen.flatMap((id) => [...(ranges[id] ?? [])].map((position) => ({ routineId: id, position })));
-    const latest = new Map<string, TurnOnResult>((results ?? []).map((r) => [r.routineId, r]));
-    const isFinal = (r?: TurnOnResult) => !!r && r.status !== "retry" && r.status !== "failed";
+    // Earlier failures get one fresh try per press; within this press a failure is final.
+    const latest = new Map<string, TurnOnResult>((results ?? []).filter((r) => r.status !== "retry" && r.status !== "failed").map((r) => [r.routineId, r]));
+    const isFinal = (r?: TurnOnResult) => !!r && r.status !== "retry";
     try {
       for (let round = 0; round < 12; round++) {
         const settled = chosen.filter((id) => isFinal(latest.get(id)));
