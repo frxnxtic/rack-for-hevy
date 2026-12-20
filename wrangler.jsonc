@@ -14,7 +14,7 @@
     {
       "binding": "DB",
       "database_name": "rack-hevy",
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "28559f34-e314-4f85-9844-4cf7a56bdb63",
       "migrations_dir": "migrations"
     }
   ],
@@ -22,6 +22,6 @@
     "crons": ["*/5 * * * *"]
   },
   "vars": {
-    "APP_URL": "https://rack-for-hevy.example.workers.dev"
+    "APP_URL": "https://rack-for-hevy.denys-kozlov-work.workers.dev"
   }
 }
