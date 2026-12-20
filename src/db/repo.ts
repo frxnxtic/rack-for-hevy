@@ -1,5 +1,12 @@
 import type { Env } from "../env";
 
+/**
+ * Guard for INSERTs of per-user rows written after slow Hevy calls: a Disconnect that ran in
+ * the meantime deleted the user, and the write must not bring rows of a gone user back.
+ * Bind the user id once more as the last parameter.
+ */
+const USER_EXISTS = "WHERE EXISTS (SELECT 1 FROM users WHERE hevy_user_id = ?)";
+
 export type UserRow = {
   hevy_user_id: string;
   username: string | null;
@@ -50,9 +57,9 @@ export const MAX_EVENT_ATTEMPTS = 5;
 /** Records a delivery once; repeated deliveries of the same workout are ignored. */
 export async function insertEvent(env: Env, userId: string, workoutId: string): Promise<void> {
   await env.DB.prepare(
-    "INSERT OR IGNORE INTO events (workout_id, hevy_user_id, status, attempts, received_at) VALUES (?, ?, 'pending', 0, ?)",
+    `INSERT OR IGNORE INTO events (workout_id, hevy_user_id, status, attempts, received_at) SELECT ?, ?, 'pending', 0, ? ${USER_EXISTS}`,
   )
-    .bind(workoutId, userId, Date.now())
+    .bind(workoutId, userId, Date.now(), userId)
     .run();
 }
 
@@ -105,16 +112,14 @@ export async function staleProcessingEvents(
  * Conditional, so only one reclaimer wins; true if this call moved it to pending.
  */
 export async function reclaimEvent(env: Env, userId: string, workoutId: string, olderThan: number): Promise<boolean> {
-  const res = await env.DB.prepare(
+  // One statement (one subrequest): RETURNING gives the status the update produced.
+  const row = await env.DB.prepare(
     `UPDATE events SET attempts = attempts + 1,
        status = CASE WHEN attempts + 1 >= ? THEN 'failed' ELSE 'pending' END
-     WHERE hevy_user_id = ? AND workout_id = ? AND status = 'processing' AND (claimed_at IS NULL OR claimed_at < ?)`,
+     WHERE hevy_user_id = ? AND workout_id = ? AND status = 'processing' AND (claimed_at IS NULL OR claimed_at < ?)
+     RETURNING status`,
   )
     .bind(MAX_EVENT_ATTEMPTS, userId, workoutId, olderThan)
-    .run();
-  if (res.meta.changes !== 1) return false;
-  const row = await env.DB.prepare("SELECT status FROM events WHERE hevy_user_id = ? AND workout_id = ?")
-    .bind(userId, workoutId)
     .first<{ status: string }>();
   return row?.status === "pending";
 }
@@ -139,15 +144,61 @@ export async function getManagedRoutine(env: Env, userId: string, routineId: str
 }
 
 /** exercise_template_id -> raw equipment spec_json, for every mapped exercise of the user. */
-export async function getEquipmentByTemplate(env: Env, userId: string): Promise<Map<string, string>> {
-  const res = await env.DB.prepare(
+function equipmentByTemplateStmt(env: Env, userId: string): D1PreparedStatement {
+  return env.DB.prepare(
     `SELECT ee.exercise_template_id AS template_id, e.spec_json AS spec_json
      FROM exercise_equipment ee JOIN equipment e ON e.id = ee.equipment_id AND e.hevy_user_id = ee.hevy_user_id
      WHERE ee.hevy_user_id = ?`,
-  )
-    .bind(userId)
-    .all<{ template_id: string; spec_json: string }>();
-  return new Map(res.results.map((r) => [r.template_id, r.spec_json]));
+  ).bind(userId);
+}
+
+/** Progress state of several routines in one query: routine_id -> position -> row. */
+export async function getProgressStatesFor(env: Env, userId: string, routineIds: string[]): Promise<Map<string, Map<number, ProgressStateRow>>> {
+  const out = new Map<string, Map<number, ProgressStateRow>>(routineIds.map((id) => [id, new Map()]));
+  for (const ids of idChunks(routineIds)) {
+    const res = await env.DB.prepare(
+      `SELECT routine_id, position, exercise_template_id, base_lower, base_upper, miss_streak, range_extended
+       FROM progress_state WHERE hevy_user_id = ? AND routine_id IN (${ids.map(() => "?").join(",")})`,
+    )
+      .bind(userId, ...ids)
+      .all<ProgressStateRow & { routine_id: string }>();
+    for (const { routine_id, ...row } of res.results) out.get(routine_id)?.set(row.position, row);
+  }
+  return out;
+}
+
+/** The newest card of each of `workoutIds`, in one query: workout_id -> card. */
+export async function getChangesForWorkouts(env: Env, userId: string, workoutIds: string[]): Promise<Map<string, ChangeRow>> {
+  const out = new Map<string, ChangeRow>();
+  for (const ids of idChunks(workoutIds)) {
+    const res = await env.DB.prepare(
+      `SELECT id, routine_id, workout_id, items_json, applied_at FROM changes
+       WHERE hevy_user_id = ? AND workout_id IN (${ids.map(() => "?").join(",")}) ORDER BY created_at ASC`,
+    )
+      .bind(userId, ...ids)
+      .all<ChangeRow>();
+    for (const r of res.results) out.set(r.workout_id, r); // ascending: the newest wins
+  }
+  return out;
+}
+
+/** D1 allows 100 bound parameters per query: one is the user id. One query per chunk. */
+function idChunks(ids: string[]): string[][] {
+  const out: string[][] = [];
+  for (let i = 0; i < ids.length; i += 90) out.push(ids.slice(i, i + 90));
+  return out;
+}
+
+/** The user's unit and exercise_template_id -> spec_json, in one batch (one subrequest). */
+export async function loadComputeInputs(env: Env, userId: string): Promise<{ unit: "kg" | "lbs"; equipment: Map<string, string> }> {
+  const [u, eq] = await env.DB.batch<{ weight_unit?: string; template_id?: string; spec_json?: string }>([
+    env.DB.prepare("SELECT weight_unit FROM users WHERE hevy_user_id = ?").bind(userId),
+    equipmentByTemplateStmt(env, userId),
+  ]);
+  return {
+    unit: u.results[0]?.weight_unit === "lbs" ? "lbs" : "kg",
+    equipment: new Map(eq.results.map((r) => [r.template_id!, r.spec_json!])),
+  };
 }
 
 export type ProgressStateRow = {
@@ -172,11 +223,11 @@ export async function getProgressStates(env: Env, userId: string, routineId: str
 export function upsertProgressStateStmt(env: Env, userId: string, routineId: string, s: ProgressStateRow): D1PreparedStatement {
   return env.DB.prepare(
     `INSERT INTO progress_state (hevy_user_id, routine_id, position, exercise_template_id, base_lower, base_upper, miss_streak, range_extended)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     SELECT ?, ?, ?, ?, ?, ?, ?, ? ${USER_EXISTS}
      ON CONFLICT(hevy_user_id, routine_id, position) DO UPDATE SET
        exercise_template_id = excluded.exercise_template_id, base_lower = excluded.base_lower, base_upper = excluded.base_upper,
        miss_streak = excluded.miss_streak, range_extended = excluded.range_extended`,
-  ).bind(userId, routineId, s.position, s.exercise_template_id, s.base_lower, s.base_upper, s.miss_streak, s.range_extended);
+  ).bind(userId, routineId, s.position, s.exercise_template_id, s.base_lower, s.base_upper, s.miss_streak, s.range_extended, userId);
 }
 
 export function insertChangeStmt(
@@ -185,8 +236,8 @@ export function insertChangeStmt(
 ): D1PreparedStatement {
   return env.DB.prepare(
     `INSERT INTO changes (id, hevy_user_id, routine_id, workout_id, created_at, items_json, undone_at, applied_at)
-     VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`,
-  ).bind(c.id, c.userId, c.routineId, c.workoutId, c.createdAt, c.itemsJson, c.appliedAt);
+     SELECT ?, ?, ?, ?, ?, ?, NULL, ? ${USER_EXISTS}`,
+  ).bind(c.id, c.userId, c.routineId, c.workoutId, c.createdAt, c.itemsJson, c.appliedAt, c.userId);
 }
 
 export type ChangeRow = { id: string; routine_id: string; workout_id: string; items_json: string; applied_at: number | null };
@@ -274,22 +325,59 @@ export async function listEquipment(env: Env, userId: string): Promise<{ equipme
   return { equipment: eq.results as unknown as EquipmentRow[], mappings: map.results as unknown as MappingRow[] };
 }
 
+export type WelcomeSnapshot = {
+  unit: "kg" | "lbs";
+  equipment: EquipmentRow[];
+  mappings: MappingRow[];
+  cache: Map<string, CacheRow>;
+  managed: { routine_id: string; enabled: number }[];
+};
+
+/** Everything the welcome screen reads from D1, in one batch (one subrequest). */
+export async function welcomeSnapshot(env: Env, userId: string): Promise<WelcomeSnapshot> {
+  const [u, eq, map, cache, managed] = await env.DB.batch<Record<string, unknown>>([
+    env.DB.prepare("SELECT weight_unit FROM users WHERE hevy_user_id = ?").bind(userId),
+    env.DB.prepare("SELECT id, name, spec_json FROM equipment WHERE hevy_user_id = ? ORDER BY rowid").bind(userId),
+    env.DB.prepare("SELECT exercise_template_id, equipment_id, title FROM exercise_equipment WHERE hevy_user_id = ? ORDER BY rowid").bind(userId),
+    env.DB.prepare("SELECT template_id, title, equipment, weights_json FROM welcome_cache WHERE hevy_user_id = ?").bind(userId),
+    env.DB.prepare("SELECT routine_id, enabled FROM managed_routines WHERE hevy_user_id = ?").bind(userId),
+  ]);
+  return {
+    unit: u.results[0]?.weight_unit === "lbs" ? "lbs" : "kg",
+    equipment: eq.results as unknown as EquipmentRow[],
+    mappings: map.results as unknown as MappingRow[],
+    cache: new Map((cache.results as unknown as CacheRow[]).map((x) => [x.template_id, x])),
+    managed: managed.results as unknown as { routine_id: string; enabled: number }[],
+  };
+}
+
+/** True once the user has any managed_routines row (they went through Turn on or Settings before). */
+export async function hasManagedRoutines(env: Env, userId: string): Promise<boolean> {
+  return (await env.DB.prepare("SELECT 1 AS x FROM managed_routines WHERE hevy_user_id = ? LIMIT 1").bind(userId).first()) !== null;
+}
+
 export async function getEquipmentRow(env: Env, userId: string, id: string): Promise<EquipmentRow | null> {
   return env.DB.prepare("SELECT id, name, spec_json FROM equipment WHERE hevy_user_id = ? AND id = ?").bind(userId, id).first<EquipmentRow>();
 }
 
 export function insertEquipmentStmt(env: Env, userId: string, id: string, name: string, specJson: string, ignore = false): D1PreparedStatement {
-  return env.DB.prepare(`INSERT ${ignore ? "OR IGNORE " : ""}INTO equipment (id, hevy_user_id, name, spec_json) VALUES (?, ?, ?, ?)`).bind(id, userId, name, specJson);
+  return env.DB.prepare(`INSERT ${ignore ? "OR IGNORE " : ""}INTO equipment (id, hevy_user_id, name, spec_json) SELECT ?, ?, ?, ? ${USER_EXISTS}`).bind(
+    id,
+    userId,
+    name,
+    specJson,
+    userId,
+  );
 }
 
 export function upsertMappingStmt(env: Env, userId: string, templateId: string, equipmentId: string, title: string | null, ignore = false): D1PreparedStatement {
   return env.DB.prepare(
     ignore
-      ? "INSERT OR IGNORE INTO exercise_equipment (hevy_user_id, exercise_template_id, equipment_id, title) VALUES (?, ?, ?, ?)"
-      : `INSERT INTO exercise_equipment (hevy_user_id, exercise_template_id, equipment_id, title) VALUES (?, ?, ?, ?)
+      ? `INSERT OR IGNORE INTO exercise_equipment (hevy_user_id, exercise_template_id, equipment_id, title) SELECT ?, ?, ?, ? ${USER_EXISTS}`
+      : `INSERT INTO exercise_equipment (hevy_user_id, exercise_template_id, equipment_id, title) SELECT ?, ?, ?, ? ${USER_EXISTS}
          ON CONFLICT(hevy_user_id, exercise_template_id) DO UPDATE SET
            equipment_id = excluded.equipment_id, title = COALESCE(excluded.title, exercise_equipment.title)`,
-  ).bind(userId, templateId, equipmentId, title);
+  ).bind(userId, templateId, equipmentId, title, userId);
 }
 
 export async function updateEquipment(env: Env, userId: string, id: string, name: string, specJson: string): Promise<boolean> {
@@ -316,9 +404,9 @@ export async function listManagedRoutines(env: Env, userId: string): Promise<Man
 /** Creates or flips a routine row. Never touches last_workout_start or the lease columns. */
 export function setManagedStmt(env: Env, userId: string, routineId: string, enabled: boolean, title: string): D1PreparedStatement {
   return env.DB.prepare(
-    `INSERT INTO managed_routines (hevy_user_id, routine_id, enabled, last_workout_start, title) VALUES (?, ?, ?, NULL, ?)
+    `INSERT INTO managed_routines (hevy_user_id, routine_id, enabled, last_workout_start, title) SELECT ?, ?, ?, NULL, ? ${USER_EXISTS}
      ON CONFLICT(hevy_user_id, routine_id) DO UPDATE SET enabled = excluded.enabled, title = excluded.title`,
-  ).bind(userId, routineId, enabled ? 1 : 0, title);
+  ).bind(userId, routineId, enabled ? 1 : 0, title, userId);
 }
 
 /** Disables every managed routine not in `keep`. */
@@ -361,8 +449,8 @@ export async function getWelcomeCache(env: Env, userId: string): Promise<Map<str
 
 export function putWelcomeCacheStmt(env: Env, userId: string, row: CacheRow): D1PreparedStatement {
   return env.DB.prepare(
-    "INSERT OR REPLACE INTO welcome_cache (hevy_user_id, template_id, title, equipment, weights_json, fetched_at) VALUES (?, ?, ?, ?, ?, ?)",
-  ).bind(userId, row.template_id, row.title, row.equipment, row.weights_json, Date.now());
+    `INSERT OR REPLACE INTO welcome_cache (hevy_user_id, template_id, title, equipment, weights_json, fetched_at) SELECT ?, ?, ?, ?, ?, ? ${USER_EXISTS}`,
+  ).bind(userId, row.template_id, row.title, row.equipment, row.weights_json, Date.now(), userId);
 }
 
 export function deleteWelcomeCacheStmt(env: Env, userId: string, templateId: string): D1PreparedStatement {

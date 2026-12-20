@@ -1,5 +1,6 @@
 import type { Env } from "../env";
 import { getAccessToken } from "../auth/tokens";
+import { chargeFetch } from "../budget";
 import type {
   HevyExerciseTemplate,
   HevyHistoryEntry,
@@ -28,6 +29,14 @@ export class HevyApiError extends Error {
   }
 }
 
+/** The request never got an answer (DNS, connection reset): transient, retry later. */
+export class NetworkError extends Error {
+  constructor() {
+    super("Network error talking to Hevy");
+    this.name = "NetworkError";
+  }
+}
+
 /** Used by the OAuth callback, before the user row exists. */
 export async function getUserInfoWithToken(accessToken: string): Promise<HevyUserInfo> {
   const res = await fetch(`${API}/v1/user/info`, {
@@ -39,29 +48,60 @@ export async function getUserInfoWithToken(accessToken: string): Promise<HevyUse
 }
 
 export class HevyClient {
+  /**
+   * Access token cached for this client (one invocation): D1 is read once, and again only
+   * after Hevy answers 401. Concurrent first requests share one read.
+   */
+  private token: Promise<string> | null = null;
+
   constructor(
     private env: Env,
     private userId: string,
   ) {}
 
+  private accessToken(): Promise<string> {
+    return this.token ?? this.readToken();
+  }
+
+  private readToken(rejected?: string): Promise<string> {
+    const p = getAccessToken(this.env, this.userId, rejected);
+    this.token = p;
+    // A failed read is retried by the next request.
+    p.catch(() => {
+      if (this.token === p) this.token = null;
+    });
+    return p;
+  }
+
   private async request<T>(path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
-    let token = await getAccessToken(this.env, this.userId);
+    let token = await this.accessToken();
     for (let attempt = 0; ; attempt++) {
-      const res = await fetch(API + path, {
-        method: init.method ?? "GET",
-        headers: {
-          authorization: `Bearer ${token}`,
-          ...(init.body !== undefined ? { "content-type": "application/json" } : {}),
-        },
-        body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
-        signal: AbortSignal.timeout(TIMEOUT_MS),
-      });
+      chargeFetch(this.env);
+      let res: Response;
+      try {
+        res = await fetch(API + path, {
+          method: init.method ?? "GET",
+          headers: {
+            authorization: `Bearer ${token}`,
+            ...(init.body !== undefined ? { "content-type": "application/json" } : {}),
+          },
+          body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+          signal: AbortSignal.timeout(TIMEOUT_MS),
+        });
+      } catch (e) {
+        // fetch rejects with TypeError when the network fails; timeouts keep their own name.
+        if (e instanceof TypeError) throw new NetworkError();
+        throw e;
+      }
       if (res.status === 429) {
         const ra = Number(res.headers.get("retry-after"));
         throw new RateLimitedError(Number.isFinite(ra) && ra > 0 ? ra : null);
       }
       if (res.status === 401 && attempt === 0) {
-        token = await getAccessToken(this.env, this.userId, token);
+        const rejected = token;
+        // Several requests may hit 401 together: one re-read serves them all.
+        const current = await this.token?.catch(() => null);
+        token = await (current && current !== rejected ? this.token! : this.readToken(rejected));
         continue;
       }
       if (!res.ok) throw new HevyApiError(res.status);

@@ -1,6 +1,7 @@
 import type { Env } from "../env";
 import type { HevyRoutine, HevyWorkout } from "../hevy/types";
-import { HevyApiError, HevyClient, RateLimitedError } from "../hevy/client";
+import { HevyApiError, HevyClient, NetworkError, RateLimitedError } from "../hevy/client";
+import { BudgetExhaustedError, reserveEnv } from "../budget";
 import { RefreshUnavailableError, RevokedError } from "../auth/tokens";
 import type { EquipmentSpec } from "../core/equipment";
 import { applyChanges, performedFor, planFromRoutineExercise, type ExerciseChange } from "../core/hevyMap";
@@ -15,10 +16,9 @@ import {
   finishEvent,
   finishEventStmt,
   getChangeForWorkout,
-  getEquipmentByTemplate,
   getManagedRoutine,
   getProgressStates,
-  getUser,
+  loadComputeInputs,
   insertChangeStmt,
   markChangeAppliedStmt,
   retryEvent,
@@ -27,7 +27,8 @@ import {
   type ProgressStateRow,
 } from "../db/repo";
 
-export type ProcessResult = "applied" | "unchanged" | "skipped" | "duplicate";
+/** `retry`: a transient failure put the event back in the queue; `failed`: it gave up. */
+export type ProcessResult = "applied" | "unchanged" | "skipped" | "duplicate" | "retry" | "failed";
 
 /**
  * Handles one webhook event (spec «Обработка тренировки», steps 1–7). The event row must
@@ -65,28 +66,32 @@ export async function processWorkout(env: Env, userId: string, workoutId: string
     if (r.changes.length === 0) await db(finishEvent(env, userId, workoutId, "done"));
     return r.changes.some(isMaterial) ? "applied" : "unchanged";
   } catch (e) {
-    await settleFailure(env, userId, workoutId, e);
-    return "skipped";
+    return settleFailure(env, userId, workoutId, e);
   }
 }
 
-/** Ruling J, applied to a failed attempt. Never throws. */
-async function settleFailure(env: Env, userId: string, workoutId: string, e: unknown): Promise<void> {
-  if (e instanceof RevokedError) return; // the user's rows are already gone
+/** Ruling J, applied to a failed attempt. Never throws. Writes may use the budget's reserve. */
+async function settleFailure(env: Env, userId: string, workoutId: string, e: unknown): Promise<ProcessResult> {
+  if (e instanceof RevokedError) return "skipped"; // the user's rows are already gone
+  const renv = reserveEnv(env);
   try {
     if (e instanceof RoutineGoneError) {
       // The routine was switched off or removed meanwhile: nothing to do, not a failure.
-      await finishEvent(env, userId, workoutId, "skipped");
+      await finishEvent(renv, userId, workoutId, "skipped");
+      return "skipped";
     } else if (isTransient(e)) {
-      await retryEvent(env, userId, workoutId);
+      await retryEvent(renv, userId, workoutId);
+      return "retry";
     } else {
       // Name only: messages of foreign errors could carry response data.
       console.error(`processWorkout failed: ${e instanceof Error ? e.name : typeof e}`);
-      await finishEvent(env, userId, workoutId, "failed");
+      await finishEvent(renv, userId, workoutId, "failed");
+      return "failed";
     }
   } catch (inner) {
     // The event stays in processing; the cron reclaims it after the stale timeout.
     console.error(`processWorkout could not settle the event: ${inner instanceof Error ? inner.name : typeof inner}`);
+    return "retry";
   }
 }
 
@@ -95,13 +100,28 @@ async function skip(env: Env, userId: string, workoutId: string): Promise<"skipp
   return "skipped";
 }
 
-/** Ruling J (+ D1 failures): transient failures go back to the queue. */
+/**
+ * Ruling J (+ D1 failures, network failures, the subrequest budget): transient failures go
+ * back to the queue.
+ */
 export function isTransient(e: unknown): boolean {
-  if (e instanceof RateLimitedError || e instanceof RefreshUnavailableError || e instanceof DbError || e instanceof LeaseBusyError) return true;
+  if (
+    e instanceof RateLimitedError ||
+    e instanceof RefreshUnavailableError ||
+    e instanceof DbError ||
+    e instanceof LeaseBusyError ||
+    e instanceof NetworkError ||
+    e instanceof BudgetExhaustedError
+  ) {
+    return true;
+  }
   if (e instanceof HevyApiError) return e.status >= 500;
   const name = (e as { name?: unknown } | null)?.name;
   if (name === "TimeoutError" || name === "AbortError") return true;
-  return e instanceof Error && e.message === "Timed out waiting for token refresh";
+  if (!(e instanceof Error)) return false;
+  // workerd's own per-invocation limit, should Rack's budget ever miscount.
+  if (/too many subrequests/i.test(e.message)) return true;
+  return e.message === "Timed out waiting for token refresh";
 }
 
 /** True when the change alters what the routine shows: weight, range or the Rack note. */
@@ -112,6 +132,23 @@ export function isMaterial(c: ExerciseChange): boolean {
     c.before.range.upper !== c.after.range.upper ||
     c.before.rackNote !== c.after.rackNote
   );
+}
+
+/**
+ * What computeChanges needs besides the routine, workout and states, read once per
+ * invocation. `specs` memoizes parsed equipment by spec_json, so loads() (memoized per spec
+ * object) is computed once per piece of equipment for the whole invocation.
+ */
+export type ComputeCtx = { unit: "kg" | "lbs"; equipment: Map<string, string>; specs: Map<string, EquipmentSpec | null> };
+
+export function computeCtx(unit: "kg" | "lbs", equipment: Map<string, string>): ComputeCtx {
+  return { unit, equipment, specs: new Map() };
+}
+
+/** Unit and equipment of the user in one D1 batch. */
+export async function loadComputeCtx(env: Env, userId: string): Promise<ComputeCtx> {
+  const { unit, equipment } = await db(loadComputeInputs(env, userId));
+  return computeCtx(unit, equipment);
 }
 
 function parseSpec(json: string | undefined): EquipmentSpec | null {
@@ -177,16 +214,10 @@ export function stateStmts(
   });
 }
 
-/** Rule per managed exercise of `routine` against `workout`; no I/O besides D1 reads. */
-export async function computeChanges(env: Env, userId: string, routine: HevyRoutine, workout: HevyWorkout) {
-  const user = await db(getUser(env, userId));
-  const unit = user?.weight_unit === "lbs" ? "lbs" : "kg";
-  const equipment = await db(getEquipmentByTemplate(env, userId));
-  const states = await db(getProgressStates(env, userId, routine.id));
-
+/** Rule per managed exercise of `routine` against `workout`. No I/O: inputs come from `ctx` and `states`. */
+export function computeChanges(ctx: ComputeCtx, routine: HevyRoutine, workout: HevyWorkout, states: Map<number, ProgressStateRow>): ExerciseChange[] {
+  const { unit, equipment, specs } = ctx;
   const changes: ExerciseChange[] = [];
-  // One parsed object per equipment row, so loads() is computed once per piece of equipment.
-  const specs = new Map<string, EquipmentSpec | null>();
   const specOf = (json: string | undefined): EquipmentSpec | null => {
     if (!json) return null;
     if (!specs.has(json)) specs.set(json, parseSpec(json));
@@ -223,7 +254,7 @@ export async function computeChanges(env: Env, userId: string, routine: HevyRout
     if (result.reason.kind !== "none") change.after.rackNote = explain(change, unit) || null;
     changes.push(change);
   });
-  return { changes, states };
+  return changes;
 }
 
 /**
@@ -239,8 +270,10 @@ async function applyCore(
   workout: HevyWorkout,
   client: HevyClient,
   extra: D1PreparedStatement[],
+  ctx?: ComputeCtx,
 ): Promise<{ changes: ExerciseChange[]; stale: boolean }> {
-  const { changes, states } = await computeChanges(env, userId, routine, workout);
+  const states = await db(getProgressStates(env, userId, routine.id));
+  const changes = computeChanges(ctx ?? (await loadComputeCtx(env, userId)), routine, workout, states);
   // Serialises workouts of one routine: a newer workout already processed wins.
   if (!(await db(advanceLastWorkoutStart(env, userId, routine.id, workout.start_time)))) {
     return { changes: [], stale: true };
@@ -280,7 +313,8 @@ export async function applyForRoutine(
   workout: HevyWorkout,
   source: "webhook" | "turnOn",
   client: HevyClient = new HevyClient(env, userId),
+  ctx?: ComputeCtx,
 ): Promise<ExerciseChange[]> {
   void source; // Same logic for both paths.
-  return (await applyCore(env, userId, routine, workout, client, [])).changes;
+  return (await applyCore(env, userId, routine, workout, client, [], ctx)).changes;
 }

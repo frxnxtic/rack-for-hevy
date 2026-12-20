@@ -1,5 +1,6 @@
 import type { Env } from "../env";
 import { randomToken } from "../auth/crypto";
+import { reserveEnv } from "../budget";
 import { db } from "./dbCall";
 
 export const ROUTINE_LEASE_MS = 120_000;
@@ -45,7 +46,7 @@ export async function withRoutineLease<T>(env: Env, userId: string, routineId: s
     return await fn();
   } finally {
     try {
-      await env.DB.prepare(
+      await reserveEnv(env).DB.prepare(
         "UPDATE managed_routines SET busy_until = NULL, busy_owner = NULL WHERE hevy_user_id = ? AND routine_id = ? AND busy_owner = ?",
       )
         .bind(userId, routineId, owner)

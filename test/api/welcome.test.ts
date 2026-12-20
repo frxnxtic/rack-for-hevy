@@ -333,7 +333,7 @@ describe("fix round 1", () => {
 });
 
 describe("turn-on with default ranges for many routines", () => {
-  it("6 routines with defaultRangeFor finish within 2 calls; a 3rd call only reads routines and workouts", async () => {
+  it("6 routines with defaultRangeFor finish within 3 calls (2 per call); a 4th call only reads routines and workouts", async () => {
     const routines: HevyRoutine[] = [];
     const workouts: HevyWorkout[] = [];
     for (let i = 0; i < 6; i++) {
@@ -351,6 +351,7 @@ describe("turn-on with default ranges for many routines", () => {
     await req("/api/welcome");
     const body = { routineIds: routines.map((r) => r.id), defaultRangeFor: routines.map((r) => ({ routineId: r.id, position: 2 })) };
     const call = async () => ((await (await req("/api/welcome/turn-on", { method: "POST", body })).json()) as any).results.map((r: any) => r.status);
+    expect(await call()).toEqual(["applied", "applied", "retry", "retry", "retry", "retry"]);
     expect(await call()).toEqual(["applied", "applied", "applied", "applied", "retry", "retry"]);
     expect(await call()).toEqual(Array(6).fill("applied"));
     const before = h.calls.length;
@@ -380,18 +381,20 @@ describe("resumable welcome (Workers free plan)", () => {
     return fakeHevyWorld({ routines, workouts: [] });
   }
 
-  it("45 templates take 3 calls, none exceeds 50 fetches", async () => {
+  it("45 templates take 3 budget-sized calls, none exceeds 45 fetches", async () => {
     const h = bigWorld();
     restore = h.restore;
     const seen: any[] = [];
     for (let i = 0; i < 3; i++) {
       const before = h.calls.length;
       const body = (await (await req("/api/welcome")).json()) as any;
-      expect(h.calls.length - before, `call ${i}`).toBeLessThanOrEqual(50);
+      expect(h.calls.length - before, `call ${i}`).toBeLessThanOrEqual(45);
       seen.push(body);
     }
-    expect(seen[0]).toEqual({ status: "reading", done: 20, total: 45 });
-    expect(seen[1]).toEqual({ status: "reading", done: 40, total: 45 });
+    expect(seen[0]).toMatchObject({ status: "reading", total: 45 });
+    expect(seen[0].done).toBeGreaterThanOrEqual(15);
+    expect(seen[1]).toMatchObject({ status: "reading", total: 45 });
+    expect(seen[1].done).toBeGreaterThan(seen[0].done);
     expect(seen[2].status).toBe("ready");
     expect(seen[2].routines).toHaveLength(5);
     expect(await count("exercise_equipment")).toBe(45);
@@ -400,7 +403,7 @@ describe("resumable welcome (Workers free plan)", () => {
     expect(getsOf(h.calls, "exercise_templates")).toHaveLength(45);
   });
 
-  it("turn-on handles 4 routines per call, the rest come back as retry", async () => {
+  it("turn-on handles 2 routines per call, the rest come back as retry", async () => {
     const routines: HevyRoutine[] = [];
     const workouts: HevyWorkout[] = [];
     for (let i = 0; i < 6; i++) {
@@ -417,8 +420,9 @@ describe("resumable welcome (Workers free plan)", () => {
     await req("/api/welcome");
     const ids = routines.map((r) => r.id);
     const first = (await (await req("/api/welcome/turn-on", { method: "POST", body: { routineIds: ids, defaultRangeFor: [] } })).json()) as any;
-    expect(first.results.map((r: any) => r.status)).toEqual(["applied", "applied", "applied", "applied", "retry", "retry"]);
-    expect(puts(h.calls)).toHaveLength(4);
+    expect(first.results.map((r: any) => r.status)).toEqual(["applied", "applied", "retry", "retry", "retry", "retry"]);
+    expect(puts(h.calls)).toHaveLength(2);
+    await req("/api/welcome/turn-on", { method: "POST", body: { routineIds: ids, defaultRangeFor: [] } });
     const second = (await (await req("/api/welcome/turn-on", { method: "POST", body: { routineIds: ids, defaultRangeFor: [] } })).json()) as any;
     expect(second.results.map((r: any) => r.status)).toEqual(Array(6).fill("applied"));
     expect(puts(h.calls)).toHaveLength(6);

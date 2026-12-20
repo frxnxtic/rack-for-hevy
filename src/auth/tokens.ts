@@ -1,5 +1,7 @@
 import type { Env } from "../env";
-import { deleteUser, getUser } from "../db/repo";
+import { chargeFetch, reserveEnv } from "../budget";
+import { db } from "../db/dbCall";
+import { deleteUser, getUser, type UserRow } from "../db/repo";
 import { decrypt, encrypt, randomToken } from "./crypto";
 
 /** Transient refresh failure (timeout, 5xx, malformed response): the user is kept; retry later. */
@@ -39,12 +41,14 @@ export async function getAccessToken(env: Env, userId: string, rejected?: string
 
     const now = Date.now();
     const owner = randomToken(16);
-    const res = await env.DB.prepare(
-      `UPDATE users SET refresh_lock_until = ?, refresh_lock_owner = ?
-       WHERE hevy_user_id = ? AND (refresh_lock_until IS NULL OR refresh_lock_until < ?)`,
-    )
-      .bind(now + LEASE_MS, owner, userId, now)
-      .run();
+    const res = await db(
+      env.DB.prepare(
+        `UPDATE users SET refresh_lock_until = ?, refresh_lock_owner = ?
+         WHERE hevy_user_id = ? AND (refresh_lock_until IS NULL OR refresh_lock_until < ?)`,
+      )
+        .bind(now + LEASE_MS, owner, userId, now)
+        .run(),
+    );
     if (res.meta.changes === 1) return refreshHoldingLease(env, userId, owner, rejected);
 
     if (Date.now() >= deadline) throw new Error("Timed out waiting for token refresh");
@@ -54,24 +58,28 @@ export async function getAccessToken(env: Env, userId: string, rejected?: string
 
 /** Fresh stored token, or null if a refresh is needed. Throws RevokedError if the user is gone. */
 async function readFresh(env: Env, userId: string, rejected?: string): Promise<string | null> {
-  const row = await getUser(env, userId);
+  return (await readRow(env, userId, rejected)).fresh;
+}
+
+async function readRow(env: Env, userId: string, rejected?: string): Promise<{ row: UserRow & { refresh_enc: string }; fresh: string | null }> {
+  const row = await db(getUser(env, userId));
   if (!row || !row.access_enc || !row.refresh_enc) throw new RevokedError();
-  if ((row.access_expires_at ?? 0) - Date.now() < REFRESH_MARGIN_MS) return null;
+  const r = row as UserRow & { refresh_enc: string };
+  if ((row.access_expires_at ?? 0) - Date.now() < REFRESH_MARGIN_MS) return { row: r, fresh: null };
   const access = await decrypt(row.access_enc, env.TOKEN_KEY);
-  return access === rejected ? null : access;
+  return { row: r, fresh: access === rejected ? null : access };
 }
 
 async function refreshHoldingLease(env: Env, userId: string, owner: string, rejected?: string): Promise<string> {
   try {
     // Someone may have refreshed between our read and winning the lease.
-    const again = await readFresh(env, userId, rejected);
-    if (again) return again;
+    const { row, fresh } = await readRow(env, userId, rejected);
+    if (fresh) return fresh;
 
-    const row = await getUser(env, userId);
-    if (!row?.refresh_enc) throw new RevokedError();
     const sentBlob = row.refresh_enc;
     const refreshToken = await decrypt(sentBlob, env.TOKEN_KEY);
 
+    chargeFetch(env);
     let res: Response;
     try {
       res = await fetch("https://hevy.com/api/token", {
@@ -92,11 +100,9 @@ async function refreshHoldingLease(env: Env, userId: string, owner: string, reje
     if (res.status === 400 || res.status === 401) {
       // Delete only if the refresh token we sent is still the stored one. If it changed,
       // someone else already rotated it and this rejection is just the stale token.
-      const del = await env.DB.prepare("DELETE FROM users WHERE hevy_user_id = ? AND refresh_enc = ?")
-        .bind(userId, sentBlob)
-        .run();
+      const del = await db(env.DB.prepare("DELETE FROM users WHERE hevy_user_id = ? AND refresh_enc = ?").bind(userId, sentBlob).run());
       if (del.meta.changes === 1) {
-        await deleteUser(env, userId);
+        await db(deleteUser(env, userId));
         throw new RevokedError();
       }
       const current = await readFresh(env, userId, rejected);
@@ -114,18 +120,20 @@ async function refreshHoldingLease(env: Env, userId: string, owner: string, reje
 
     // New refresh token is persisted (with the access token) before the access token is returned.
     // Compare-and-set on the refresh blob we sent, so a stale writer cannot clobber newer tokens.
-    const saved = await env.DB.prepare(
-      `UPDATE users SET access_enc = ?, refresh_enc = ?, access_expires_at = ?
-       WHERE hevy_user_id = ? AND refresh_enc = ?`,
-    )
-      .bind(
-        await encrypt(data.access_token, env.TOKEN_KEY),
-        await encrypt(data.refresh_token, env.TOKEN_KEY),
-        Date.now() + (data.expires_in ?? 3600) * 1000,
-        userId,
-        sentBlob,
+    const saved = await db(
+      env.DB.prepare(
+        `UPDATE users SET access_enc = ?, refresh_enc = ?, access_expires_at = ?
+         WHERE hevy_user_id = ? AND refresh_enc = ?`,
       )
-      .run();
+        .bind(
+          await encrypt(data.access_token, env.TOKEN_KEY),
+          await encrypt(data.refresh_token, env.TOKEN_KEY),
+          Date.now() + (data.expires_in ?? 3600) * 1000,
+          userId,
+          sentBlob,
+        )
+        .run(),
+    );
     if (saved.meta.changes !== 1) {
       const current = await readFresh(env, userId, rejected);
       if (current) return current;
@@ -133,11 +141,11 @@ async function refreshHoldingLease(env: Env, userId: string, owner: string, reje
     }
     return data.access_token;
   } finally {
-    // Only release our own lease.
-    await env.DB.prepare(
-      "UPDATE users SET refresh_lock_until = NULL, refresh_lock_owner = NULL WHERE hevy_user_id = ? AND refresh_lock_owner = ?",
-    )
+    // Only release our own lease; if the release fails the lease simply expires.
+    await reserveEnv(env)
+      .DB.prepare("UPDATE users SET refresh_lock_until = NULL, refresh_lock_owner = NULL WHERE hevy_user_id = ? AND refresh_lock_owner = ?")
       .bind(userId, owner)
-      .run();
+      .run()
+      .catch(() => undefined);
   }
 }
