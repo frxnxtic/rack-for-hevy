@@ -40,26 +40,39 @@ function commonStep(sorted: Grams[]): Grams | null {
   return best;
 }
 
-/** Observed weights plus a regular ladder min + k*step; ladder points snap to observed weights within half a step. */
+/** Beyond this many ladder points the step is implausible; keep observed weights only. */
+const MAX_LADDER_POINTS = 500;
+
+/**
+ * Observed weights plus a regular ladder min + k*step. Each observed weight replaces its nearest
+ * ladder point (tie -> the lower point); unmatched observed weights are kept; no invented point
+ * above the observed max.
+ */
 function ladder(observed: Grams[]): Grams[] {
   const step = commonStep(observed);
   if (observed.length < 2 || step === null) return observed;
   const min = observed[0];
   const max = observed[observed.length - 1];
-  const used = new Set<Grams>();
-  const out = new Set<Grams>();
-  for (let k = 0; ; k++) {
-    const point = min + k * step;
-    let snap: Grams | null = null;
-    for (const o of observed) {
-      if (Math.abs(o - point) * 2 <= step && (snap === null || Math.abs(o - point) < Math.abs(snap - point))) snap = o;
-    }
-    if (snap !== null) used.add(snap);
-    out.add(snap ?? point);
-    if ((snap ?? point) >= max) break;
+  if ((max - min) / step > MAX_LADDER_POINTS) return observed;
+  const last = Math.ceil((max - min) / step);
+  const points: Grams[] = [];
+  for (let k = 0; k <= last; k++) points.push(min + k * step);
+  const claimed = new Map<number, Grams>();
+  const extras: Grams[] = [];
+  for (const o of observed) {
+    const lo = Math.min(Math.floor((o - min) / step), last);
+    const hi = Math.min(lo + 1, last);
+    const k = Math.abs(o - points[lo]) <= Math.abs(points[hi] - o) ? lo : hi;
+    const cur = claimed.get(k);
+    if (cur === undefined) claimed.set(k, o);
+    else if (Math.abs(o - points[k]) < Math.abs(cur - points[k])) {
+      extras.push(cur);
+      claimed.set(k, o);
+    } else extras.push(o);
   }
-  for (const o of observed) if (!used.has(o)) out.add(o);
-  return [...out].sort((a, b) => a - b);
+  const out = new Set<Grams>(extras);
+  points.forEach((pt, k) => out.add(claimed.get(k) ?? pt));
+  return [...out].filter((w) => w <= max).sort((a, b) => a - b);
 }
 
 function plates(unit: "kg" | "lbs"): PlatePair[] {
@@ -95,7 +108,8 @@ export function guessGym(input: Input[], unit: "kg" | "lbs"): GuessedEquipment[]
   for (const i of input) {
     const e = i.template.equipment;
     if (e === "machine") push(`machine:${i.templateId}`, i);
-    else if (e === "dumbbell" || e === "kettlebell") push("dumbbells", i);
+    else if (e === "dumbbell") push("dumbbells", i);
+    else if (e === "kettlebell") push("kettlebells", i);
     else if (e === "barbell") push("barbell", i);
     else if (e === "plate") push("plate", i);
     else if (e === "none") push("bodyweight", i);
@@ -111,12 +125,14 @@ export function guessGym(input: Input[], unit: "kg" | "lbs"): GuessedEquipment[]
     const addAll = (id: string, name: string, spec: EquipmentSpec) => ids.forEach((t) => add(id, name, spec, t));
     if (key.startsWith("machine:")) {
       const weights = ladder(observed);
-      const id = `machine-${weights.join("-")}`;
+      const id = weights.length ? `machine-${weights.join("-")}` : `machine-empty-${ids[0]}`;
       let name = machineNames.get(id);
       if (!name) { name = `Cable / machine ${++machineN}`; machineNames.set(id, name); }
       addAll(id, name, { kind: { type: "machineStack", weights } });
     } else if (key === "dumbbells") {
       addAll("dumbbells", "Dumbbells", { kind: { type: "dumbbells", weights: ladder(observed) } });
+    } else if (key === "kettlebells") {
+      addAll("kettlebells", "Kettlebells", { kind: { type: "dumbbells", weights: observed } });
     } else if (key === "barbell") {
       const bar = unit === "kg" ? kgToGrams(20) : lbToGrams(45);
       addAll(`barbell-${unit}`, "Barbell", { kind: { type: "barbell", bar, plates: plates(unit) } });

@@ -82,4 +82,38 @@ describe("guessGym", () => {
     expect(r[1].spec.kind.type).toBe("fixed");
     expect(r[1].templateIds).toEqual(["x"]);
   });
+
+  it("kettlebells are separate and not gap-filled", () => {
+    const r = guessGym([item("d", "dumbbell", [10, 12.5, 17.5]), item("k", "kettlebell", [16, 24])], "kg");
+    expect(r.map((e) => e.name)).toEqual(["Dumbbells", "Kettlebells"]);
+    expect(r[1].id).toBe("kettlebells");
+    expect(loads(r[0].spec)).toEqual(g(10, 12.5, 15, 17.5));
+    expect(loads(r[1].spec)).toEqual(g(16, 24));
+  });
+
+  it("implausible step ratio returns observed only, fast", () => {
+    const t0 = Date.now();
+    const [eq] = guessGym([item("m", "machine", [10, 10.001, 200])], "kg");
+    expect(Date.now() - t0).toBeLessThan(500);
+    expect(loads(eq.spec)).toEqual(g(10, 10.001, 200));
+  });
+
+  it("does not invent a point above the observed max", () => {
+    const [eq] = guessGym([item("m", "machine", [10, 20, 36])], "kg");
+    expect(loads(eq.spec)).toEqual(g(10, 20, 30, 36));
+  });
+
+  it("a weight half-way between points snaps only to the lower point", () => {
+    const [eq] = guessGym([item("m", "machine", [10, 20, 25, 40, 50])], "kg");
+    expect(loads(eq.spec)).toEqual(g(10, 20, 25, 30, 40, 50));
+    const [t] = guessGym([item("m", "machine", [10, 20, 30, 45])], "kg");
+    expect(loads(t.spec)).toEqual(g(10, 20, 30, 45));
+  });
+
+  it("empty-history machines get distinct deterministic ids", () => {
+    const input = [item("a", "machine", []), item("b", "machine", [])];
+    const r = guessGym(input, "kg");
+    expect(r.map((e) => e.id)).toEqual(["machine-empty-a", "machine-empty-b"]);
+    expect(guessGym(input, "kg").map((e) => e.id)).toEqual(r.map((e) => e.id));
+  });
 });
