@@ -7,6 +7,8 @@ import { applyChanges, performedFor, planFromRoutineExercise, type ExerciseChang
 import { currentRackNote, routineShows } from "../core/routineMatch";
 import { progress, type ProgressState } from "../core/progression";
 import { explain } from "../core/explain";
+import { DbError, db } from "../db/dbCall";
+import { LeaseBusyError, withRoutineLease } from "../db/lease";
 import {
   advanceLastWorkoutStart,
   claimEvent,
@@ -27,23 +29,6 @@ import {
 
 export type ProcessResult = "applied" | "unchanged" | "skipped" | "duplicate";
 
-/** A D1 failure: always transient, the event goes back to the queue. */
-class DbError extends Error {
-  constructor() {
-    super("D1 operation failed");
-    this.name = "DbError";
-  }
-}
-
-/** Wraps a D1 call so its failure is classified as transient. */
-async function db<T>(p: Promise<T>): Promise<T> {
-  try {
-    return await p;
-  } catch {
-    throw new DbError();
-  }
-}
-
 /**
  * Handles one webhook event (spec «Обработка тренировки», steps 1–7). The event row must
  * exist; it is claimed atomically, so concurrent or repeated deliveries process it once.
@@ -55,7 +40,11 @@ export async function processWorkout(env: Env, userId: string, workoutId: string
   try {
     const client = new HevyClient(env, userId);
     const pendingCard = await db(getChangeForWorkout(env, userId, workoutId));
-    if (pendingCard) return await resume(env, userId, workoutId, pendingCard, client);
+    if (pendingCard) {
+      return await withRoutineLease(env, userId, pendingCard.routine_id, () =>
+        resume(env, userId, workoutId, pendingCard, client),
+      );
+    }
 
     const workout = await client.getWorkout(workoutId);
     if (!workout.routine_id) return await skip(env, userId, workoutId);
@@ -67,8 +56,11 @@ export async function processWorkout(env: Env, userId: string, workoutId: string
     }
 
     // Always plan from the current routine: manual edits since the workout win over old snapshots.
-    const routine = await client.getRoutine(workout.routine_id);
-    const r = await applyCore(env, userId, routine, workout, client, [finishEventStmt(env, userId, workoutId, "done")]);
+    // The lease serialises this GET -> PUT -> state section with undo of the same routine.
+    const r = await withRoutineLease(env, userId, workout.routine_id, async () => {
+      const routine = await client.getRoutine(workout.routine_id!);
+      return applyCore(env, userId, routine, workout, client, [finishEventStmt(env, userId, workoutId, "done")]);
+    });
     if (r.stale) return await skip(env, userId, workoutId);
     if (r.changes.length === 0) await db(finishEvent(env, userId, workoutId, "done"));
     return r.changes.some(isMaterial) ? "applied" : "unchanged";
@@ -102,7 +94,7 @@ async function skip(env: Env, userId: string, workoutId: string): Promise<"skipp
 
 /** Ruling J (+ D1 failures): transient failures go back to the queue. */
 export function isTransient(e: unknown): boolean {
-  if (e instanceof RateLimitedError || e instanceof RefreshUnavailableError || e instanceof DbError) return true;
+  if (e instanceof RateLimitedError || e instanceof RefreshUnavailableError || e instanceof DbError || e instanceof LeaseBusyError) return true;
   if (e instanceof HevyApiError) return e.status >= 500;
   const name = (e as { name?: unknown } | null)?.name;
   if (name === "TimeoutError" || name === "AbortError") return true;

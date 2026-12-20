@@ -24,7 +24,7 @@ export async function seedWorld(opts: { stackKg?: number[]; enabled?: boolean; l
       JSON.stringify(spec),
     ),
     env.DB.prepare("INSERT INTO exercise_equipment VALUES (?, 'TPL-LAT', 'eq-stack')").bind(USER),
-    env.DB.prepare("INSERT INTO managed_routines VALUES (?, 'r-pull-1', ?, ?)").bind(
+    env.DB.prepare("INSERT INTO managed_routines (hevy_user_id, routine_id, enabled, last_workout_start) VALUES (?, 'r-pull-1', ?, ?)").bind(
       USER,
       opts.enabled === false ? 0 : 1,
       opts.lastStart ?? null,

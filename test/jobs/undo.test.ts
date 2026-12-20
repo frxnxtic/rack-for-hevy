@@ -5,6 +5,7 @@ import { undoChange } from "../../src/jobs/undo";
 import type { HevyRoutine, PutRoutineBody } from "../../src/hevy/types";
 import type { ExerciseChange } from "../../src/core/hevyMap";
 import { json, stubFetch } from "../helpers";
+import type { Env } from "../../src/env";
 import { USER, puts, routine, seedWorld, workout } from "./setup";
 
 let restore: (() => void) | undefined;
@@ -105,7 +106,8 @@ describe("undoChange", () => {
     const h = hevy();
     restore = h.restore;
     const id = await applied();
-    // Add a second exercise item to the card by hand: Seated Row (position 1) as if it had been changed.
+    // Add a second item for Seated Row (position 1) whose weights (59 -> 61 kg) match neither
+    // side of the row's current 60 kg: manual on weight alone (range and note equal the row's).
     const row = (await env.DB.prepare("SELECT items_json FROM changes WHERE id = ?").bind(id).first<{ items_json: string }>())!;
     const items = JSON.parse(row.items_json) as ExerciseChange[];
     const second: ExerciseChange = {
@@ -113,11 +115,10 @@ describe("undoChange", () => {
       position: 1,
       templateId: "TPL-ROW",
       title: "Seated Row",
-      before: { weightGrams: 60000, range: items[0].before.range, rackNote: null },
-      after: { weightGrams: 61000, range: items[0].before.range, rackNote: null },
+      before: { weightGrams: 59000, range: { lower: 8, upper: 12 }, rackNote: "Rack · Targets 10/10/10 at 60 kg." },
+      after: { weightGrams: 61000, range: { lower: 8, upper: 12 }, rackNote: "Rack · Targets 10/10/10 at 60 kg." },
     };
     await env.DB.prepare("UPDATE changes SET items_json = ? WHERE id = ?").bind(JSON.stringify([items[0], second]), id).run();
-    // Row currently shows 60 kg (not 61): manual. Its ranges in the fixture may differ, so it is manual either way.
     const res = await undoChange(env, USER, id);
     expect(res.restored).toBe(1);
     expect(res.skipped).toEqual([{ position: 1, reason: "manual" }]);
@@ -225,5 +226,122 @@ describe("POST /api/changes/:id/undo", () => {
     expect(res.status).toBe(503);
     expect(await res.json()).toEqual({ error: "try_again" });
     expect(await undoneAt(id)).toBeNull();
+  });
+});
+
+const lease = () =>
+  env.DB.prepare("SELECT busy_until, busy_owner FROM managed_routines WHERE routine_id = 'r-pull-1'").first<{
+    busy_until: number | null;
+    busy_owner: string | null;
+  }>();
+const hold = () =>
+  env.DB.prepare("UPDATE managed_routines SET busy_until = ?, busy_owner = 'someone' WHERE routine_id = 'r-pull-1'").bind(Date.now() + 20_000).run();
+
+/** env whose D1 batch fails. */
+function failingBatch(): Env {
+  const real = env.DB;
+  const DB = new Proxy(real, {
+    get(t, p) {
+      if (p === "batch") return () => Promise.reject(new Error("D1_ERROR: boom"));
+      const v = Reflect.get(t, p) as unknown;
+      return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(t) : v;
+    },
+  });
+  return { ...env, DB } as Env;
+}
+
+describe("undo robustness", () => {
+  it("PUT landed but the D1 batch failed: the retry makes no PUT, restores state and sets undone_at", async () => {
+    await seedWorld();
+    const h = hevy();
+    restore = h.restore;
+    const id = await applied();
+    const n = puts(h.calls).length;
+
+    await expect(undoChange(failingBatch(), USER, id)).rejects.toMatchObject({ name: "DbError" });
+    expect(puts(h.calls)).toHaveLength(n + 1);
+    expect(weights(h)).toEqual([52, 52, 52]);
+    expect(await undoneAt(id)).toBeNull();
+    expect((await lease())?.busy_owner).toBeNull();
+
+    expect(await undoChange(env, USER, id)).toEqual({ restored: 1, skipped: [] });
+    expect(puts(h.calls)).toHaveLength(n + 1);
+    expect(await undoneAt(id)).toEqual(expect.any(Number));
+    expect(await stateRow()).toEqual({ miss_streak: 0, range_extended: 0 });
+  });
+
+  it("lease held: undo is a 503 try_again, no PUT, lease untouched", async () => {
+    await seedWorld();
+    const h = hevy();
+    restore = h.restore;
+    const id = await applied();
+    await hold();
+    const n = puts(h.calls).length;
+    const sess = "rack_session=sess1";
+    await env.DB.prepare("INSERT OR REPLACE INTO sessions (id, hevy_user_id, expires_at) VALUES ('sess1', ?, ?)")
+      .bind(USER, Date.now() + 3_600_000)
+      .run();
+    const res = await SELF.fetch(`https://example.com/api/changes/${id}/undo`, { method: "POST", headers: { cookie: sess } });
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ error: "try_again" });
+    expect(puts(h.calls)).toHaveLength(n);
+    expect((await lease())?.busy_owner).toBe("someone");
+  });
+
+  it("lease held: processWorkout leaves the event pending and does not PUT", async () => {
+    await seedWorld();
+    const h = hevy();
+    restore = h.restore;
+    await hold();
+    await processWorkout(env, USER, "w-pull-1");
+    expect(puts(h.calls)).toHaveLength(0);
+    expect(
+      await env.DB.prepare("SELECT status, attempts FROM events WHERE workout_id = 'w-pull-1'").first(),
+    ).toEqual({ status: "pending", attempts: 1 });
+  });
+
+  it("lease is released after success and after a failed PUT", async () => {
+    await seedWorld();
+    const h = hevy();
+    restore = h.restore;
+    const id = await applied();
+    expect((await lease())?.busy_owner).toBeNull();
+    await undoChange(env, USER, id);
+    expect(await lease()).toEqual({ busy_until: null, busy_owner: null });
+
+    h.restore();
+    await seedWorld();
+    const bad = hevy({ putStatus: 500 });
+    restore = bad.restore;
+    await processWorkout(env, USER, "w-pull-1");
+    expect(await lease()).toEqual({ busy_until: null, busy_owner: null });
+  });
+
+  it("an expired lease can be taken over", async () => {
+    await seedWorld();
+    const h = hevy();
+    restore = h.restore;
+    const id = await applied();
+    await env.DB.prepare("UPDATE managed_routines SET busy_until = ?, busy_owner = 'dead'").bind(Date.now() - 1).run();
+    expect((await undoChange(env, USER, id)).restored).toBe(1);
+  });
+
+  it("the managed row is gone: 409 routine_gone", async () => {
+    await seedWorld();
+    const h = hevy();
+    restore = h.restore;
+    const id = await applied();
+    await env.DB.prepare("DELETE FROM managed_routines").run();
+    await expect(undoChange(env, USER, id)).rejects.toMatchObject({ status: 409, code: "routine_gone" });
+  });
+
+  it("Hevy 404 on the routine fetch: 409 routine_gone", async () => {
+    await seedWorld();
+    const h = hevy();
+    const id = await applied();
+    h.restore();
+    const gone = hevy({ getStatus: 404 });
+    restore = gone.restore;
+    await expect(undoChange(env, USER, id)).rejects.toMatchObject({ status: 409, code: "routine_gone" });
   });
 });

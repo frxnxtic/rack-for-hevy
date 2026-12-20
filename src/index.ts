@@ -20,7 +20,7 @@ app.post("/api/changes/:id/undo", async (c) => {
   try {
     return c.json(await undoChange(c.env, userId, c.req.param("id")));
   } catch (e) {
-    if (e instanceof UndoError) return c.json({ error: e.status === 404 ? "not_found" : "not_undoable" }, e.status);
+    if (e instanceof UndoError) return c.json({ error: e.code }, e.status);
     if (e instanceof RevokedError) return c.json({ error: "unauthorized" }, 401);
     if (isTransient(e)) return c.json({ error: "try_again" }, 503);
     console.error(`undo failed: ${e instanceof Error ? e.name : typeof e}`);

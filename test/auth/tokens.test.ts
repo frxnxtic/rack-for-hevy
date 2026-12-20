@@ -86,7 +86,7 @@ describe("getAccessToken", () => {
         env.DB.prepare("INSERT INTO sessions (id, hevy_user_id, expires_at) VALUES ('s1', ?, 1)").bind(uid),
         env.DB.prepare("INSERT INTO equipment (id, hevy_user_id, name, spec_json) VALUES ('e1', ?, 'x', '{}')").bind(uid),
         env.DB.prepare("INSERT INTO exercise_equipment VALUES (?, 't', 'e1')").bind(uid),
-        env.DB.prepare("INSERT INTO managed_routines VALUES (?, 'r', 1, NULL)").bind(uid),
+        env.DB.prepare("INSERT INTO managed_routines (hevy_user_id, routine_id, enabled, last_workout_start) VALUES (?, 'r', 1, NULL)").bind(uid),
         env.DB.prepare("INSERT INTO progress_state VALUES (?, 'r', 0, 't', 1, 2, 0, 0)").bind(uid),
         env.DB.prepare("INSERT INTO events (workout_id, hevy_user_id, status, attempts, received_at) VALUES ('w', ?, 'done', 0, 1)").bind(uid),
         env.DB.prepare("INSERT INTO changes (id, hevy_user_id, routine_id, workout_id, created_at, items_json, undone_at) VALUES ('c', ?, 'r', 'w', 1, '[]', NULL)").bind(uid),

@@ -27,11 +27,11 @@ describe("routineShows", () => {
     expect(routineShows(base, change(), "before")).toBe(true);
   });
 
-  it("tolerates 1 g of weight rounding (lb user: 1.134 kg stored vs 1133.98 g)", () => {
+  it("tolerates 1 g of weight rounding (lb user: 1.1339 kg stored vs 1133 g)", () => {
     const r = clone(base);
-    for (const s of r.exercises[0].sets) s.weight_kg = 1.134;
-    expect(routineShows(r, change({ weightGrams: 1133.98 }), "before")).toBe(true);
-    expect(routineShows(r, change({ weightGrams: 1136 }), "before")).toBe(false);
+    for (const s of r.exercises[0].sets) s.weight_kg = 1.1339;
+    expect(routineShows(r, change({ weightGrams: 1133 }), "before")).toBe(true);
+    expect(routineShows(r, change({ weightGrams: 1131 }), "before")).toBe(false);
   });
 
   it("compares the Rack note as trimmed text", () => {
