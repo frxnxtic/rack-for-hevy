@@ -3,7 +3,7 @@ import type { HevyRoutine, HevyWorkout } from "../hevy/types";
 import { HevyApiError, HevyClient, NetworkError, RateLimitedError } from "../hevy/client";
 import { BudgetExhaustedError, reserveEnv } from "../budget";
 import { RefreshUnavailableError, RevokedError } from "../auth/tokens";
-import { learnWeight, type EquipmentSpec } from "../core/equipment";
+import { implausibleWeight, learnWeight, reaches, type EquipmentSpec } from "../core/equipment";
 import { applyChanges, performedFor, planFromRoutineExercise, type ExerciseChange } from "../core/hevyMap";
 import { currentRackNote, routineShows } from "../core/routineMatch";
 import { progress, workingMajority, type ProgressState } from "../core/progression";
@@ -16,6 +16,7 @@ import {
   finishEvent,
   finishEventStmt,
   getChangeForWorkout,
+  getEquipmentRow,
   getManagedRoutine,
   getProgressStates,
   loadComputeInputs,
@@ -190,9 +191,17 @@ export async function resume(env: Env, userId: string, workoutId: string, card: 
     await client.putRoutine(routine.id, applyChanges(routine, material));
   }
   const states = await db(getProgressStates(env, userId, card.routine_id));
+  // The gym may have been edited since the card was made: merge into what is stored now.
+  const current = new Map<string, EquipmentSpec>();
+  for (const id of new Set(changes.flatMap((c) => (c.learned ? [c.learned.equipmentId] : [])))) {
+    const row = await db(getEquipmentRow(env, userId, id));
+    const spec = row ? parseSpec(row.spec_json) : null;
+    if (spec) current.set(id, spec);
+  }
   await db(
     env.DB.batch([
       ...stateStmts(env, userId, card.routine_id, changes, states),
+      ...learnStmts(env, userId, changes, current),
       markChangeAppliedStmt(env, card.id, Date.now()),
       done,
     ]),
@@ -207,11 +216,7 @@ export function stateStmts(
   changes: ExerciseChange[],
   states: Map<number, ProgressStateRow>,
 ): D1PreparedStatement[] {
-  // Equipment learned from the workout goes in the same batch; the last card of one equipment holds its fullest spec.
-  const learned = new Map<string, string>();
-  for (const c of changes) if (c.learned) learned.set(c.learned.equipmentId, c.learned.specJson);
-  const specStmts = [...learned].map(([id, json]) => learnEquipmentSpecStmt(env, userId, id, json));
-  const stateOnly = changes.map((c) => {
+  return changes.map((c) => {
     const s = states.get(c.position);
     const keep = s && s.exercise_template_id === c.templateId;
     return upsertProgressStateStmt(env, userId, routineId, {
@@ -223,8 +228,47 @@ export function stateStmts(
       range_extended: c.stateAfter.rangeExtended ? 1 : 0,
     });
   });
-  return [...stateOnly, ...specStmts];
 }
+
+/**
+ * Writes the weights a workout taught the gym. Each is merged into the CURRENT spec of its
+ * equipment (`current`), never a snapshot, so a gym edit made since is kept. One UPDATE per
+ * equipment; `current` is advanced to the written specs.
+ */
+export function learnStmts(env: Env, userId: string, changes: ExerciseChange[], current: Map<string, EquipmentSpec>): D1PreparedStatement[] {
+  const touched = new Set<string>();
+  for (const c of changes) {
+    if (!c.learned) continue;
+    const spec = current.get(c.learned.equipmentId);
+    const grown = spec && learnWeight(spec, c.learned.grams);
+    if (!grown) continue;
+    current.set(c.learned.equipmentId, grown);
+    touched.add(c.learned.equipmentId);
+  }
+  return [...touched].map((id) => learnEquipmentSpecStmt(env, userId, id, JSON.stringify(current.get(id)!)));
+}
+
+/** equipment id -> spec, from what a ComputeCtx already holds. */
+function currentSpecs(ctx: ComputeCtx): Map<string, EquipmentSpec> {
+  const out = new Map<string, EquipmentSpec>();
+  for (const [t, id] of ctx.equipmentIds) {
+    const json = ctx.equipment.get(t);
+    const spec = json ? parseSpec(json) : null;
+    if (spec && !out.has(id)) out.set(id, spec);
+  }
+  return out;
+}
+
+/** Keeps a reused ComputeCtx in step with what was just written. */
+function refreshCtx(ctx: ComputeCtx, current: Map<string, EquipmentSpec>, changes: ExerciseChange[]): void {
+  for (const c of changes) {
+    const id = c.learned?.equipmentId;
+    const spec = id && current.get(id);
+    if (!id || !spec) continue;
+    for (const [t, eid] of ctx.equipmentIds) if (eid === id) ctx.equipment.set(t, JSON.stringify(spec));
+  }
+}
+
 
 /** Rule per managed exercise of `routine` against `workout`. No I/O: inputs come from `ctx` and `states`. */
 export function computeChanges(ctx: ComputeCtx, routine: HevyRoutine, workout: HevyWorkout, states: Map<number, ProgressStateRow>): ExerciseChange[] {
@@ -254,11 +298,16 @@ export function computeChanges(ctx: ComputeCtx, routine: HevyRoutine, workout: H
     // A weight logged on working sets exists in the user's gym: learn it before progressing.
     let learned: ExerciseChange["learned"];
     const logged = performed.allWorkingSetsLogged ? workingMajority(performed.sets) : null;
-    const grown = logged === null ? null : learnWeight(spec, logged);
-    if (grown) {
+    const grown = logged === null ? null : learnWeight(spec, logged, plan.workingWeight);
+    if (logged !== null && grown) {
       spec = grown;
       learnedSpecs.set(learnKey, grown);
-      if (equipmentId !== undefined) learned = { equipmentId, specJson: JSON.stringify(grown) };
+      if (equipmentId !== undefined) learned = { equipmentId, grams: logged };
+    } else if (logged !== null && logged > 0) {
+      // Not learned. Plates define their own loads (kept as logged); anything else unreachable
+      // would snap to a wrong rung, so leave such an exercise alone, as for a likely typo.
+      const plates = spec.kind.type === "barbell" || spec.kind.type === "plateLoaded";
+      if (plates ? implausibleWeight(spec, logged, plan.workingWeight) : !reaches(spec, logged)) return;
     }
     plan.equipment = spec;
 
@@ -302,7 +351,8 @@ async function applyCore(
   ctx?: ComputeCtx,
 ): Promise<{ changes: ExerciseChange[]; stale: boolean }> {
   const states = await db(getProgressStates(env, userId, routine.id));
-  const changes = computeChanges(ctx ?? (await loadComputeCtx(env, userId)), routine, workout, states);
+  const cctx = ctx ?? (await loadComputeCtx(env, userId));
+  const changes = computeChanges(cctx, routine, workout, states);
   // Serialises workouts of one routine: a newer workout already processed wins.
   if (!(await db(advanceLastWorkoutStart(env, userId, routine.id, workout.start_time)))) {
     return { changes: [], stale: true };
@@ -318,15 +368,18 @@ async function applyCore(
     createdAt: Date.now(),
     itemsJson: JSON.stringify(changes),
   };
-  const stmts = stateStmts(env, userId, routine.id, changes, states);
+  const current = currentSpecs(cctx);
+  const stmts = [...stateStmts(env, userId, routine.id, changes, states), ...learnStmts(env, userId, changes, current)];
   if (material.length === 0) {
     await db(env.DB.batch([...stmts, insertChangeStmt(env, { ...card, appliedAt: Date.now() }), ...extra]));
+    refreshCtx(cctx, current, changes);
     return { changes, stale: false };
   }
   // Snapshot before the PUT (spec step 6): a retry resumes from it instead of recomputing.
   await db(insertChangeStmt(env, { ...card, appliedAt: null }).run());
   await client.putRoutine(routine.id, applyChanges(routine, material));
   await db(env.DB.batch([...stmts, markChangeAppliedStmt(env, card.id, Date.now()), ...extra]));
+  refreshCtx(cctx, current, changes);
   return { changes, stale: false };
 }
 

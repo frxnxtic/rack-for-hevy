@@ -132,6 +132,19 @@ describe("learnWeight", () => {
     expect(learnWeight({ kind: { type: "barbell", bar: 20000, plates: [{ weight: 20000, pairs: 1 }] } }, 81000)).toBeNull();
     expect(learnWeight({ kind: { type: "plateLoaded", base: 0, plates: [{ weight: 20000, pairs: 1 }], perSide: true } }, 33000)).toBeNull();
   });
+  it("tolerance is 10 g: lb rounding makes no near-duplicate rung", () => {
+    const lbStack: EquipmentSpec = { kind: { type: "machineStack", weights: [45360] } };
+    expect(learnWeight(lbStack, 45359)).toBeNull();
+    expect(learnWeight(lbStack, 45370)).toBeNull();
+    const l = learnWeight(lbStack, 47627);
+    expect(l && l.kind.type === "machineStack" && l.kind.weights).toEqual([45360, 47627]);
+  });
+  it("does not learn a likely typo (> 2x planned and > 1.5x the top rung) or a spec the limits reject", () => {
+    expect(learnWeight(stack, 860000, 86000)).toBeNull();
+    expect(learnWeight(stack, 8_600_000, 86000)).toBeNull();
+    expect(learnWeight(stack, 86000, 86000)).not.toBeNull();
+    expect(learnWeight({ kind: { type: "machineStack", weights: [1000] } }, 600_000, 600_000)).toBeNull();
+  });
   it("does not mutate the input", () => {
     learnWeight(stack, 86000);
     expect(stack.kind.type === "machineStack" && stack.kind.weights).toEqual([40000, 46000, 79000]);

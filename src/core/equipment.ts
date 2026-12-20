@@ -1,4 +1,5 @@
-import { sameWeight, type Grams } from "./weight";
+import type { Grams } from "./weight";
+import { parseSpec } from "../api/equipmentSpec";
 
 export type PlatePair = { weight: Grams; pairs: number };
 
@@ -86,24 +87,50 @@ export function nearest(spec: EquipmentSpec, target: Grams): Grams {
   return best;
 }
 
+/** Learning tolerance: wider than sameWeight so lb rounding cannot create near-duplicate rungs. */
+export const LEARN_TOLERANCE_G = 10;
+
+/** True if `spec` can already make `weight` (within the learning tolerance). */
+export function reaches(spec: EquipmentSpec, weight: Grams): boolean {
+  return loads(spec).some((w) => Math.abs(w - weight) <= LEARN_TOLERANCE_G);
+}
+
+/** A likely typo: more than 2x the planned weight and more than 1.5x the top rung. */
+export function implausibleWeight(spec: EquipmentSpec, weight: Grams, planned: Grams): boolean {
+  const top = Math.max(0, ...loads(spec));
+  return weight > 2 * planned && weight > 1.5 * top;
+}
+
 /**
  * A weight the user logged on working sets exists in their gym. Returns a new spec that can
- * make `weight`, or null when it already can (±1 g), when there is nothing to learn (zero),
- * or when plates define the loads (barbell, plateLoaded). Never mutates `spec`.
+ * make `weight`, or null when it already can (±10 g), when there is nothing to learn (zero),
+ * when plates define the loads (barbell, plateLoaded), when `weight` looks like a typo
+ * (see implausibleWeight; skipped without `planned`) or when the grown spec would break the
+ * spec limits. Never mutates `spec`.
  */
-export function learnWeight(spec: EquipmentSpec, weight: Grams): EquipmentSpec | null {
-  if (weight <= 0 || loads(spec).some((w) => sameWeight(w, weight))) return null;
+export function learnWeight(spec: EquipmentSpec, weight: Grams, planned?: Grams): EquipmentSpec | null {
+  if (weight <= 0 || reaches(spec, weight)) return null;
+  if (planned !== undefined && implausibleWeight(spec, weight, planned)) return null;
   const k = spec.kind;
   const add = (list: Grams[]): Grams[] => [...list, weight].sort((a, b) => a - b);
+  let grown: EquipmentSpec;
   switch (k.type) {
     case "machineStack":
     case "dumbbells":
     case "fixed":
-      return { kind: { ...k, weights: add(k.weights) } };
+      grown = { kind: { ...k, weights: add(k.weights) } };
+      break;
     case "bodyweight":
-      return { kind: { ...k, addOns: add(k.addOns) } };
+      grown = { kind: { ...k, addOns: add(k.addOns) } };
+      break;
     case "barbell":
     case "plateLoaded":
       return null;
   }
+  try {
+    parseSpec(grown);
+  } catch {
+    return null;
+  }
+  return grown;
 }

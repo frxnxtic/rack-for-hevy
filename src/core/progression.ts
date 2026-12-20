@@ -97,7 +97,7 @@ function adoptActualWeight(plan: ExercisePlan, state: ProgressState, working: Pe
   const snapped = nearest(plan.equipment, logged);
   const type = plan.equipment.kind.type;
   const target = (type === "barbell" || type === "plateLoaded") && !sameWeight(snapped, logged) ? logged : snapped;
-  if (target === plan.workingWeight) return null;
+  if (sameWeight(target, plan.workingWeight)) return null;
   return {
     plan: { ...plan, workingWeight: target, sets: targets(plan, working) },
     state: { ...state, missStreak: 0 },
