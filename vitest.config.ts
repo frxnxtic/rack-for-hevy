@@ -6,7 +6,7 @@ export default defineConfig({
     projects: [
       {
         // Pure TS modules (src/core): plain Node, no Worker env.
-        test: { name: "unit", include: ["test/unit/**/*.test.ts"], environment: "node" },
+        test: { name: "unit", include: ["test/unit/**/*.test.ts", "test/core/**/*.test.ts"], environment: "node" },
       },
       {
         // Worker integration: SELF.fetch, env.DB with migrations applied.
@@ -28,7 +28,7 @@ export default defineConfig({
         test: {
           name: "worker",
           include: ["test/**/*.test.ts"],
-          exclude: ["test/unit/**"],
+          exclude: ["test/unit/**", "test/core/**"],
           setupFiles: ["./test/apply-migrations.ts"],
         },
       },
