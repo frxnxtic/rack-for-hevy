@@ -87,6 +87,13 @@ describe("spec validation", () => {
     });
   }
 
+  it("rejects plate sets whose validation alone would be expensive (step cap)", async () => {
+    const plates = [1, 21, 441].map((weight) => ({ weight, pairs: 20 })).concat(Array.from({ length: 27 }, () => ({ weight: 1, pairs: 20 })));
+    const res = await req("/api/equipment", { method: "POST", body: { name: "x", spec: { kind: { type: "barbell", bar: 20000, plates } } } });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: "invalid_spec", detail: "too_many_plate_combinations" });
+  });
+
   it("accepts all six kinds and strips unknown fields", async () => {
     const good = [
       { kind: { type: "machineStack", weights: [1000, 2000], addOn: 500 } },

@@ -253,7 +253,9 @@ export async function turnOn(env: Env, userId: string, input: TurnOnInput): Prom
     const workout = latest.get(id);
     try {
       // Free answers that need no Hevy request: nothing to do, or the workout's card is already applied.
-      if (positions.length === 0) {
+      // A default range that is already in place needs no PUT, so such a routine takes the free path too.
+      const needsRangePut = positions.length > 0 && withDefaultRange(all.get(id)!, positions) !== null;
+      if (!needsRangePut) {
         if (!workout) {
           results.push({ routineId: id, title, status: "no_workout", changes: [] });
           continue;

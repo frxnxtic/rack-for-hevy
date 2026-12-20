@@ -6,6 +6,8 @@ export const MAX_PAIRS = 20;
 /** loads() enumerates distinct plate subset sums; cap their number. */
 const MAX_DISTINCT_SUMS = 20_000;
 const MAX_PLATE_KINDS = 30;
+/** Inner-loop steps of the distinct-sum enumeration: bounds the CPU cost of validation itself. */
+const MAX_STEPS = 200_000;
 
 export class SpecError extends Error {
   constructor(public detail: string) {
@@ -33,13 +35,14 @@ function plates(v: unknown): PlatePair[] {
     return { weight: p.weight, pairs: p.pairs };
   });
   // Same enumeration as loads(), aborted as soon as it gets too large.
+  let steps = 0;
   let sums = new Set<number>([0]);
   for (const plate of out) {
     const next = new Set<number>();
     for (const sum of sums) {
       for (let n = 0; n <= plate.pairs; n++) {
         next.add(sum + plate.weight * n);
-        if (next.size > MAX_DISTINCT_SUMS) throw new SpecError("too many plate combinations");
+        if (next.size > MAX_DISTINCT_SUMS || ++steps > MAX_STEPS) throw new SpecError("too_many_plate_combinations");
       }
     }
     sums = next;

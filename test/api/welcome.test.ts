@@ -279,6 +279,11 @@ describe("fix round 1", () => {
     const body = (await (await req("/api/welcome")).json()) as any;
     expect(body.status).toBe("ready");
     expect(body.routines[0].unmanaged).toMatchObject([{ position: 3, templateId: "TPL-GONE", why: "noEquipment" }]);
+    const before = h.calls.length;
+    const again = (await (await req("/api/welcome")).json()) as any;
+    expect(again.status).toBe("ready");
+    expect(again.routines[0].unmanaged).toMatchObject([{ templateId: "TPL-GONE", why: "noEquipment" }]);
+    expect(h.calls.slice(before).filter((c) => /exercise_(templates|history)/.test(c.url))).toHaveLength(0);
   });
 
   it("GET /api/routines reports unmanagedCount", async () => {
@@ -324,6 +329,35 @@ describe("fix round 1", () => {
     const res = await api.request("/me", { headers: { cookie: "rack_session=sess-api" } }, { ...env, DB: broken });
     expect(res.status).toBe(503);
     expect(env.DB).toBe(real);
+  });
+});
+
+describe("turn-on with default ranges for many routines", () => {
+  it("6 routines with defaultRangeFor finish within 2 calls; a 3rd call only reads routines and workouts", async () => {
+    const routines: HevyRoutine[] = [];
+    const workouts: HevyWorkout[] = [];
+    for (let i = 0; i < 6; i++) {
+      const r = clone(pullRoutine());
+      r.id = `r-${i}`;
+      r.exercises[2].sets.forEach((s) => (s.rep_range = null));
+      routines.push(r);
+      const w = clone(pullWorkout());
+      w.id = `w-${i}`;
+      w.routine_id = r.id;
+      workouts.push(w);
+    }
+    const h = fakeHevyWorld({ routines, workouts });
+    restore = h.restore;
+    await req("/api/welcome");
+    const body = { routineIds: routines.map((r) => r.id), defaultRangeFor: routines.map((r) => ({ routineId: r.id, position: 2 })) };
+    const call = async () => ((await (await req("/api/welcome/turn-on", { method: "POST", body })).json()) as any).results.map((r: any) => r.status);
+    expect(await call()).toEqual(["applied", "applied", "applied", "applied", "retry", "retry"]);
+    expect(await call()).toEqual(Array(6).fill("applied"));
+    const before = h.calls.length;
+    expect(await call()).toEqual(Array(6).fill("applied"));
+    const extra = h.calls.slice(before).filter((c) => !/\/v1\/(routines|workouts)\?/.test(c.url));
+    expect(extra).toHaveLength(0);
+    for (const r of h.routines.values()) expect(r.exercises[2].sets[0].rep_range).toEqual({ start: 8, end: 12 });
   });
 });
 
