@@ -2,7 +2,7 @@ import type { ComponentChildren } from "preact";
 import { navigate } from "../main";
 
 /** Public repository, set at submission time. */
-export const REPO_URL = "";
+export const REPO_URL = "https://github.com/frxnxtic/rack-for-hevy";
 
 function Mark() {
   return (
