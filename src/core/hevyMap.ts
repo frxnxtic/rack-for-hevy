@@ -160,3 +160,29 @@ export function applyChanges(routine: HevyRoutine, changes: ExerciseChange[]): P
   if ("notes" in routine) body.routine.notes = routine.notes ?? null;
   return body;
 }
+
+/** Range given to working sets that have a weight but no rep range (spec: «диапазон по умолчанию 8–12»). */
+export const DEFAULT_REP_RANGE = { start: 8, end: 12 };
+
+/**
+ * PUT body that only adds DEFAULT_REP_RANGE to the working sets of `positions` that lack a range
+ * (and only where the exercise has a weighted working set). Everything else, notes included, is
+ * copied as it was. null when there is nothing to set.
+ */
+export function withDefaultRange(routine: HevyRoutine, positions: number[]): PutRoutineBody | null {
+  const body = applyChanges(routine, []);
+  let touched = false;
+  for (const pos of new Set(positions)) {
+    const src = routine.exercises[pos];
+    const dst = body.routine.exercises[pos];
+    if (!src || !dst) continue;
+    if (!src.sets.some((s) => isWorking(s.type) && s.weight_kg !== null)) continue;
+    src.sets.forEach((s, i) => {
+      if (isWorking(s.type) && (s.rep_range?.start == null || s.rep_range?.end == null)) {
+        dst.sets[i].rep_range = { ...DEFAULT_REP_RANGE };
+        touched = true;
+      }
+    });
+  }
+  return touched ? body : null;
+}

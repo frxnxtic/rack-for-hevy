@@ -255,3 +255,97 @@ export async function laterLiveChanges(env: Env, userId: string, routineId: stri
 export function markChangeUndoneStmt(env: Env, id: string, at: number): D1PreparedStatement {
   return env.DB.prepare("UPDATE changes SET undone_at = ? WHERE id = ? AND undone_at IS NULL").bind(at, id);
 }
+
+// ---- Task 9: gym, routines, feed ----
+
+export type EquipmentRow = { id: string; name: string; spec_json: string };
+export type MappingRow = { exercise_template_id: string; equipment_id: string; title: string | null };
+
+export async function countEquipment(env: Env, userId: string): Promise<number> {
+  const r = await env.DB.prepare("SELECT COUNT(*) AS n FROM equipment WHERE hevy_user_id = ?").bind(userId).first<{ n: number }>();
+  return r?.n ?? 0;
+}
+
+export async function listEquipment(env: Env, userId: string): Promise<{ equipment: EquipmentRow[]; mappings: MappingRow[] }> {
+  const [eq, map] = await env.DB.batch<EquipmentRow & MappingRow>([
+    env.DB.prepare("SELECT id, name, spec_json FROM equipment WHERE hevy_user_id = ? ORDER BY rowid").bind(userId),
+    env.DB.prepare("SELECT exercise_template_id, equipment_id, title FROM exercise_equipment WHERE hevy_user_id = ? ORDER BY rowid").bind(userId),
+  ]);
+  return { equipment: eq.results as unknown as EquipmentRow[], mappings: map.results as unknown as MappingRow[] };
+}
+
+export async function getEquipmentRow(env: Env, userId: string, id: string): Promise<EquipmentRow | null> {
+  return env.DB.prepare("SELECT id, name, spec_json FROM equipment WHERE hevy_user_id = ? AND id = ?").bind(userId, id).first<EquipmentRow>();
+}
+
+export function insertEquipmentStmt(env: Env, userId: string, id: string, name: string, specJson: string, ignore = false): D1PreparedStatement {
+  return env.DB.prepare(`INSERT ${ignore ? "OR IGNORE " : ""}INTO equipment (id, hevy_user_id, name, spec_json) VALUES (?, ?, ?, ?)`).bind(id, userId, name, specJson);
+}
+
+export function upsertMappingStmt(env: Env, userId: string, templateId: string, equipmentId: string, title: string | null, ignore = false): D1PreparedStatement {
+  return env.DB.prepare(
+    ignore
+      ? "INSERT OR IGNORE INTO exercise_equipment (hevy_user_id, exercise_template_id, equipment_id, title) VALUES (?, ?, ?, ?)"
+      : `INSERT INTO exercise_equipment (hevy_user_id, exercise_template_id, equipment_id, title) VALUES (?, ?, ?, ?)
+         ON CONFLICT(hevy_user_id, exercise_template_id) DO UPDATE SET
+           equipment_id = excluded.equipment_id, title = COALESCE(excluded.title, exercise_equipment.title)`,
+  ).bind(userId, templateId, equipmentId, title);
+}
+
+export async function updateEquipment(env: Env, userId: string, id: string, name: string, specJson: string): Promise<boolean> {
+  const r = await env.DB.prepare("UPDATE equipment SET name = ?, spec_json = ? WHERE hevy_user_id = ? AND id = ?").bind(name, specJson, userId, id).run();
+  return r.meta.changes === 1;
+}
+
+/** Deletes the equipment and every mapping to it. False if it is not the user's. */
+export async function deleteEquipment(env: Env, userId: string, id: string): Promise<boolean> {
+  const [, del] = await env.DB.batch([
+    env.DB.prepare("DELETE FROM exercise_equipment WHERE hevy_user_id = ? AND equipment_id = ?").bind(userId, id),
+    env.DB.prepare("DELETE FROM equipment WHERE hevy_user_id = ? AND id = ?").bind(userId, id),
+  ]);
+  return del.meta.changes === 1;
+}
+
+export type ManagedListRow = { routine_id: string; enabled: number; title: string | null };
+
+export async function listManagedRoutines(env: Env, userId: string): Promise<ManagedListRow[]> {
+  const r = await env.DB.prepare("SELECT routine_id, enabled, title FROM managed_routines WHERE hevy_user_id = ?").bind(userId).all<ManagedListRow>();
+  return r.results;
+}
+
+/** Creates or flips a routine row. Never touches last_workout_start or the lease columns. */
+export function setManagedStmt(env: Env, userId: string, routineId: string, enabled: boolean, title: string): D1PreparedStatement {
+  return env.DB.prepare(
+    `INSERT INTO managed_routines (hevy_user_id, routine_id, enabled, last_workout_start, title) VALUES (?, ?, ?, NULL, ?)
+     ON CONFLICT(hevy_user_id, routine_id) DO UPDATE SET enabled = excluded.enabled, title = excluded.title`,
+  ).bind(userId, routineId, enabled ? 1 : 0, title);
+}
+
+/** Disables every managed routine not in `keep`. */
+export function disableOthersStmt(env: Env, userId: string, keep: string[]): D1PreparedStatement {
+  const marks = keep.map(() => "?").join(",");
+  return env.DB.prepare(
+    `UPDATE managed_routines SET enabled = 0 WHERE hevy_user_id = ? ${keep.length ? `AND routine_id NOT IN (${marks})` : ""}`,
+  ).bind(userId, ...keep);
+}
+
+export type FeedRow = { id: string; routine_id: string; workout_id: string; created_at: number; items_json: string; undone_at: number | null };
+
+/** Applied cards, newest first; `after` = the last row of the previous page. */
+export async function feedPage(env: Env, userId: string, after: { createdAt: number; id: string } | null, limit: number): Promise<FeedRow[]> {
+  const base = `SELECT id, routine_id, workout_id, created_at, items_json, undone_at FROM changes WHERE hevy_user_id = ? AND applied_at IS NOT NULL`;
+  const order = ` ORDER BY created_at DESC, id DESC LIMIT ?`;
+  const st = after
+    ? env.DB.prepare(`${base} AND (created_at < ? OR (created_at = ? AND id < ?))${order}`).bind(userId, after.createdAt, after.createdAt, after.id, limit)
+    : env.DB.prepare(base + order).bind(userId, limit);
+  return (await st.all<FeedRow>()).results;
+}
+
+/** Applied, not undone cards of a routine created at or after `since` (to find superseding cards). */
+export async function liveChangesSince(env: Env, userId: string, routineId: string, since: number): Promise<{ created_at: number; items_json: string }[]> {
+  const r = await env.DB.prepare(
+    `SELECT created_at, items_json FROM changes
+     WHERE hevy_user_id = ? AND routine_id = ? AND created_at >= ? AND applied_at IS NOT NULL AND undone_at IS NULL`,
+  ).bind(userId, routineId, since).all<{ created_at: number; items_json: string }>();
+  return r.results;
+}

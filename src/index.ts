@@ -2,31 +2,15 @@ import { Hono } from "hono";
 import type { Env } from "./env";
 import { oauth } from "./auth/oauth";
 import { verifyHevySignature } from "./auth/crypto";
-import { getCookie } from "hono/cookie";
-import { RevokedError } from "./auth/tokens";
-import { getSessionUser, getUser, insertEvent, pendingEvents, reclaimEvent, staleProcessingEvents } from "./db/repo";
-import { isTransient, processWorkout } from "./jobs/processWorkout";
-import { UndoError, undoChange } from "./jobs/undo";
+import { api } from "./api/routes";
+import { getUser, insertEvent, pendingEvents, reclaimEvent, staleProcessingEvents } from "./db/repo";
+import { processWorkout } from "./jobs/processWorkout";
 
 const app = new Hono<{ Bindings: Env }>();
 
 app.route("/oauth", oauth);
 
-/** Undo a change card: session cookie → user; errors from Hevy map to 401 / 503. */
-app.post("/api/changes/:id/undo", async (c) => {
-  const sid = getCookie(c, "rack_session");
-  const userId = sid ? await getSessionUser(c.env, sid) : null;
-  if (!userId) return c.json({ error: "unauthorized" }, 401);
-  try {
-    return c.json(await undoChange(c.env, userId, c.req.param("id")));
-  } catch (e) {
-    if (e instanceof UndoError) return c.json({ error: e.code }, e.status);
-    if (e instanceof RevokedError) return c.json({ error: "unauthorized" }, 401);
-    if (isTransient(e)) return c.json({ error: "try_again" }, 503);
-    console.error(`undo failed: ${e instanceof Error ? e.name : typeof e}`);
-    return c.json({ error: "failed" }, 502);
-  }
-});
+app.route("/api", api);
 
 app.get("/healthz", (c) => c.text("ok"));
 

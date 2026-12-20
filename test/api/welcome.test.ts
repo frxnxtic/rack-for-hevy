@@ -1,0 +1,254 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { env } from "cloudflare:test";
+import { USER, clone, fakeHevyWorld, getsOf, pullRoutine, pullWorkout, puts, req, seedApi } from "./setup";
+import type { HevyRoutine, HevyWorkout } from "../../src/hevy/types";
+
+let restore: (() => void) | undefined;
+beforeEach(() => seedApi());
+afterEach(() => {
+  restore?.();
+  restore = undefined;
+});
+
+const count = async (table: string) =>
+  (await env.DB.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE hevy_user_id = ?`).bind(USER).first<{ n: number }>())!.n;
+
+function legRoutine(): HevyRoutine {
+  const r = clone(pullRoutine());
+  r.id = "r-leg-1";
+  r.title = "Leg Day";
+  return r;
+}
+function legWorkout(): HevyWorkout {
+  const w = clone(pullWorkout());
+  w.id = "w-leg-1";
+  w.routine_id = "r-leg-1";
+  return w;
+}
+
+describe("GET /api/me", () => {
+  it("returns username and unit", async () => {
+    expect(await (await req("/api/me")).json()).toEqual({ username: "tester", weightUnit: "kg" });
+  });
+});
+
+describe("401 / 404 guards", () => {
+  it("every /api route answers 401 without a valid session", async () => {
+    const routes: [string, string][] = [
+      ["GET", "/api/me"], ["GET", "/api/welcome"], ["POST", "/api/welcome/turn-on"], ["GET", "/api/routines"],
+      ["PUT", "/api/routines"], ["GET", "/api/equipment"], ["POST", "/api/equipment"], ["PUT", "/api/equipment/x"],
+      ["DELETE", "/api/equipment/x"], ["PUT", "/api/exercise-equipment/t"], ["GET", "/api/changes"],
+      ["POST", "/api/changes/x/undo"], ["POST", "/api/disconnect"],
+    ];
+    for (const [method, path] of routes) {
+      expect((await req(path, { method, cookie: null })).status, `${method} ${path}`).toBe(401);
+      expect((await req(path, { method, cookie: "rack_session=nope" })).status, `${method} ${path} bad`).toBe(401);
+    }
+  });
+});
+
+describe("GET /api/welcome", () => {
+  it("guesses and saves the gym, previews changes, writes nothing to Hevy", async () => {
+    const h = fakeHevyWorld();
+    restore = h.restore;
+    const res = await req("/api/welcome");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as any;
+
+    expect(puts(h.calls)).toHaveLength(0);
+    expect(await count("changes")).toBe(0);
+    expect(await count("progress_state")).toBe(0);
+    expect(await count("managed_routines")).toBe(0);
+    expect(await count("equipment")).toBeGreaterThan(0);
+    expect(await count("exercise_equipment")).toBe(4);
+
+    expect(body.weightUnit).toBe("kg");
+    const names = body.equipment.map((e: any) => e.templateIds).flat().sort();
+    expect(names).toEqual(["TPL-FACE", "TPL-HAM", "TPL-LAT", "TPL-ROW"]);
+    expect(body.equipment.every((e: any) => e.id && e.name && e.spec.kind && Array.isArray(e.exercises))).toBe(true);
+
+    expect(body.routines).toHaveLength(1);
+    const r = body.routines[0];
+    expect(r).toMatchObject({ id: "r-pull-1", title: "Pull Day", enabledByDefault: true });
+    const lat = r.changes.find((c: any) => c.templateId === "TPL-LAT");
+    expect(lat.reason).toMatchObject({ kind: "increaseWeight", from: 52000, to: 59000 });
+    expect(lat.after.rackNote).toContain("Rack · ");
+    expect(r.unmanaged).toEqual([]);
+  });
+
+  it("a second call reuses the saved gym and reads no templates or history", async () => {
+    const h = fakeHevyWorld();
+    restore = h.restore;
+    const a = (await (await req("/api/welcome")).json()) as any;
+    const before = h.calls.length;
+    const b = (await (await req("/api/welcome")).json()) as any;
+    expect(getsOf(h.calls.slice(before), "exercise_templates")).toHaveLength(0);
+    expect(getsOf(h.calls.slice(before), "exercise_history")).toHaveLength(0);
+    expect(b.equipment).toEqual(a.equipment);
+  });
+
+  it("does not overwrite a gym the user already edited", async () => {
+    const h = fakeHevyWorld();
+    restore = h.restore;
+    await req("/api/welcome");
+    await env.DB.prepare("UPDATE equipment SET name = 'My cables' WHERE hevy_user_id = ?").bind(USER).run();
+    const b = (await (await req("/api/welcome")).json()) as any;
+    expect(b.equipment.some((e: any) => e.name === "My cables")).toBe(true);
+  });
+
+  it("lists exercises without a rep range or weight as unmanaged", async () => {
+    const r = pullRoutine();
+    r.exercises[2].sets.forEach((s) => (s.rep_range = null)); // Face Pull
+    r.exercises[3].sets.forEach((s) => (s.weight_kg = null)); // Hammer Curl
+    const h = fakeHevyWorld({ routines: [r] });
+    restore = h.restore;
+    const body = (await (await req("/api/welcome")).json()) as any;
+    expect(body.routines[0].unmanaged).toEqual([
+      { position: 2, title: "Face Pull", why: "noRange" },
+      { position: 3, title: "Hammer Curl", why: "noWeight" },
+    ]);
+  });
+
+  it("a routine without a workout has no changes", async () => {
+    const h = fakeHevyWorld({ workouts: [] });
+    restore = h.restore;
+    const body = (await (await req("/api/welcome")).json()) as any;
+    expect(body.routines[0].changes).toEqual([]);
+  });
+
+  it("Hevy 500 -> 503 try_again", async () => {
+    const h = fakeHevyWorld({ failGet: 500 });
+    restore = h.restore;
+    const res = await req("/api/welcome");
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ error: "try_again" });
+  });
+
+  it("a revoked user -> 401 and the session cookie is cleared", async () => {
+    const h = fakeHevyWorld({ tokenStatus: 400 });
+    restore = h.restore;
+    // Access token expired and Hevy's token endpoint rejects the refresh: the user revoked access.
+    await env.DB.prepare("UPDATE users SET access_expires_at = 0").run();
+    const res = await req("/api/welcome");
+    expect(res.status).toBe(401);
+    expect(res.headers.get("set-cookie") ?? "").toContain("rack_session=;");
+  });
+});
+
+describe("POST /api/welcome/turn-on", () => {
+  it("changes only the chosen routine and enables only it", async () => {
+    const h = fakeHevyWorld({ routines: [pullRoutine(), legRoutine()], workouts: [pullWorkout(), legWorkout()] });
+    restore = h.restore;
+    await req("/api/welcome");
+    const res = await req("/api/welcome/turn-on", { method: "POST", body: { routineIds: ["r-pull-1"], defaultRangeFor: [] } });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as any;
+    expect(body.results).toHaveLength(1);
+    expect(body.results[0]).toMatchObject({ routineId: "r-pull-1", status: "applied" });
+
+    const p = puts(h.calls);
+    expect(p).toHaveLength(1);
+    expect(p[0].url).toContain("/routines/r-pull-1");
+    expect(h.routines.get("r-pull-1")!.exercises[0].sets.map((s) => s.weight_kg)).toEqual([59, 59, 59]);
+    expect(h.routines.get("r-leg-1")!.exercises[0].sets.map((s) => s.weight_kg)).toEqual([52, 52, 52]);
+    const rows = await env.DB.prepare("SELECT routine_id, enabled FROM managed_routines ORDER BY routine_id").all();
+    expect(rows.results).toEqual([{ routine_id: "r-pull-1", enabled: 1 }]);
+    const card = await env.DB.prepare("SELECT applied_at FROM changes WHERE hevy_user_id = ?").bind(USER).first<{ applied_at: number }>();
+    expect(card!.applied_at).toEqual(expect.any(Number));
+  });
+
+  it("disables routines that were enabled but are no longer chosen", async () => {
+    const h = fakeHevyWorld({ routines: [pullRoutine(), legRoutine()], workouts: [pullWorkout(), legWorkout()] });
+    restore = h.restore;
+    await req("/api/welcome");
+    await req("/api/welcome/turn-on", { method: "POST", body: { routineIds: ["r-pull-1", "r-leg-1"], defaultRangeFor: [] } });
+    await req("/api/welcome/turn-on", { method: "POST", body: { routineIds: ["r-leg-1"], defaultRangeFor: [] } });
+    const rows = await env.DB.prepare("SELECT routine_id, enabled FROM managed_routines ORDER BY routine_id").all();
+    expect(rows.results).toEqual([{ routine_id: "r-leg-1", enabled: 1 }, { routine_id: "r-pull-1", enabled: 0 }]);
+  });
+
+  it("repeating turn-on does not change the routine twice (resumes from the card)", async () => {
+    const h = fakeHevyWorld();
+    restore = h.restore;
+    await req("/api/welcome");
+    const body = { routineIds: ["r-pull-1"], defaultRangeFor: [] };
+    await req("/api/welcome/turn-on", { method: "POST", body });
+    const n = puts(h.calls).length;
+    const res = (await (await req("/api/welcome/turn-on", { method: "POST", body })).json()) as any;
+    expect(res.results[0].status).toBe("applied");
+    expect(puts(h.calls)).toHaveLength(n);
+    expect(await count("changes")).toBe(1);
+    expect(h.routines.get("r-pull-1")!.exercises[0].sets.map((s) => s.weight_kg)).toEqual([59, 59, 59]);
+  });
+
+  it("sets 8–12 on exercises without a range, then progresses them", async () => {
+    const r = pullRoutine();
+    r.exercises[2].sets.forEach((s) => (s.rep_range = null)); // Face Pull, 25 kg
+    const h = fakeHevyWorld({ routines: [r] });
+    restore = h.restore;
+    await req("/api/welcome");
+    const res = await req("/api/welcome/turn-on", {
+      method: "POST",
+      body: { routineIds: ["r-pull-1"], defaultRangeFor: [{ routineId: "r-pull-1", position: 2 }] },
+    });
+    expect(res.status).toBe(200);
+    const face = h.routines.get("r-pull-1")!.exercises[2];
+    expect(face.sets.map((s) => s.rep_range)).toEqual([{ start: 8, end: 12 }, { start: 8, end: 12 }]);
+    expect(face.sets.map((s) => s.weight_kg)).toEqual([25, 25]);
+    // Other exercises untouched apart from their normal progression.
+    expect(h.routines.get("r-pull-1")!.exercises[0].sets.map((s) => s.weight_kg)).toEqual([59, 59, 59]);
+    const base = await env.DB.prepare("SELECT base_lower, base_upper FROM progress_state WHERE position = 2").first();
+    expect(base).toEqual({ base_lower: 8, base_upper: 12 });
+  });
+
+  it("a busy routine comes back as retry without failing the others", async () => {
+    const h = fakeHevyWorld({ routines: [pullRoutine(), legRoutine()], workouts: [pullWorkout(), legWorkout()] });
+    restore = h.restore;
+    await req("/api/welcome");
+    await env.DB.prepare(
+      "INSERT INTO managed_routines (hevy_user_id, routine_id, enabled, last_workout_start, busy_until, busy_owner) VALUES (?, 'r-pull-1', 1, NULL, ?, 'someone')",
+    ).bind(USER, Date.now() + 60_000).run();
+    const res = await req("/api/welcome/turn-on", { method: "POST", body: { routineIds: ["r-pull-1", "r-leg-1"], defaultRangeFor: [] } });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as any;
+    expect(body.results.map((r: any) => [r.routineId, r.status])).toEqual([["r-pull-1", "retry"], ["r-leg-1", "applied"]]);
+    expect(h.routines.get("r-pull-1")!.exercises[0].sets.map((s) => s.weight_kg)).toEqual([52, 52, 52]);
+    expect(h.routines.get("r-leg-1")!.exercises[0].sets.map((s) => s.weight_kg)).toEqual([59, 59, 59]);
+  });
+
+  it("a routine without a workout is enabled and reports no_workout", async () => {
+    const h = fakeHevyWorld({ workouts: [] });
+    restore = h.restore;
+    const body = (await (await req("/api/welcome/turn-on", { method: "POST", body: { routineIds: ["r-pull-1"], defaultRangeFor: [] } })).json()) as any;
+    expect(body.results[0]).toMatchObject({ routineId: "r-pull-1", status: "no_workout" });
+    expect(puts(h.calls)).toHaveLength(0);
+    expect(await count("managed_routines")).toBe(1);
+  });
+
+  it("an unknown routine id -> 404; a malformed body -> 400", async () => {
+    const h = fakeHevyWorld();
+    restore = h.restore;
+    expect((await req("/api/welcome/turn-on", { method: "POST", body: { routineIds: ["nope"], defaultRangeFor: [] } })).status).toBe(404);
+    expect((await req("/api/welcome/turn-on", { method: "POST", body: { routineIds: "r-pull-1" } })).status).toBe(400);
+  });
+});
+
+describe("GET/PUT /api/routines", () => {
+  it("lists Hevy routines with their enabled flag and toggles it", async () => {
+    const h = fakeHevyWorld({ routines: [pullRoutine(), legRoutine()] });
+    restore = h.restore;
+    let body = (await (await req("/api/routines")).json()) as any;
+    expect(body.routines).toEqual([
+      { id: "r-pull-1", title: "Pull Day", enabled: false },
+      { id: "r-leg-1", title: "Leg Day", enabled: false },
+    ]);
+    expect((await req("/api/routines", { method: "PUT", body: { routineId: "r-leg-1", enabled: true } })).status).toBe(200);
+    body = (await (await req("/api/routines")).json()) as any;
+    expect(body.routines[1].enabled).toBe(true);
+    await req("/api/routines", { method: "PUT", body: { routineId: "r-leg-1", enabled: false } });
+    body = (await (await req("/api/routines")).json()) as any;
+    expect(body.routines[1].enabled).toBe(false);
+    expect((await req("/api/routines", { method: "PUT", body: { routineId: "ghost", enabled: true } })).status).toBe(404);
+    expect((await req("/api/routines", { method: "PUT", body: { routineId: "r-leg-1" } })).status).toBe(400);
+  });
+});

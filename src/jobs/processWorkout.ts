@@ -129,7 +129,7 @@ function parseSpec(json: string | undefined): EquipmentSpec | null {
  * the routine shows `after` → the PUT landed; shows `before` → PUT again; anything else →
  * someone edited it in between, so give up (card stays unconfirmed).
  */
-async function resume(env: Env, userId: string, workoutId: string, card: ChangeRow, client: HevyClient): Promise<ProcessResult> {
+export async function resume(env: Env, userId: string, workoutId: string, card: ChangeRow, client: HevyClient): Promise<ProcessResult> {
   const done = finishEventStmt(env, userId, workoutId, "done");
   if (card.applied_at !== null) {
     await db(done.run());
@@ -178,7 +178,7 @@ export function stateStmts(
 }
 
 /** Rule per managed exercise of `routine` against `workout`; no I/O besides D1 reads. */
-async function computeChanges(env: Env, userId: string, routine: HevyRoutine, workout: HevyWorkout) {
+export async function computeChanges(env: Env, userId: string, routine: HevyRoutine, workout: HevyWorkout) {
   const user = await db(getUser(env, userId));
   const unit = user?.weight_unit === "lbs" ? "lbs" : "kg";
   const equipment = await db(getEquipmentByTemplate(env, userId));
