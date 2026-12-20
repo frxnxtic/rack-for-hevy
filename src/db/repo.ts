@@ -59,17 +59,19 @@ export async function insertEvent(env: Env, userId: string, workoutId: string): 
 /** Atomically moves a pending event to processing; false if someone else has it or it is finished. */
 export async function claimEvent(env: Env, userId: string, workoutId: string): Promise<boolean> {
   const res = await env.DB.prepare(
-    "UPDATE events SET status = 'processing' WHERE hevy_user_id = ? AND workout_id = ? AND status = 'pending'",
+    "UPDATE events SET status = 'processing', claimed_at = ? WHERE hevy_user_id = ? AND workout_id = ? AND status = 'pending'",
   )
-    .bind(userId, workoutId)
+    .bind(Date.now(), userId, workoutId)
     .run();
   return res.meta.changes === 1;
 }
 
+export function finishEventStmt(env: Env, userId: string, workoutId: string, status: "done" | "skipped" | "failed"): D1PreparedStatement {
+  return env.DB.prepare("UPDATE events SET status = ? WHERE hevy_user_id = ? AND workout_id = ?").bind(status, userId, workoutId);
+}
+
 export async function finishEvent(env: Env, userId: string, workoutId: string, status: "done" | "skipped" | "failed"): Promise<void> {
-  await env.DB.prepare("UPDATE events SET status = ? WHERE hevy_user_id = ? AND workout_id = ?")
-    .bind(status, userId, workoutId)
-    .run();
+  await finishEventStmt(env, userId, workoutId, status).run();
 }
 
 /** Back to the queue after a transient failure; gives up (failed) after MAX_EVENT_ATTEMPTS. */
@@ -81,6 +83,40 @@ export async function retryEvent(env: Env, userId: string, workoutId: string): P
   )
     .bind(MAX_EVENT_ATTEMPTS, userId, workoutId)
     .run();
+}
+
+/** Processing events whose claim is older than `olderThan` (the worker died or hung). */
+export async function staleProcessingEvents(
+  env: Env,
+  olderThan: number,
+  limit: number,
+): Promise<{ hevy_user_id: string; workout_id: string }[]> {
+  const res = await env.DB.prepare(
+    `SELECT hevy_user_id, workout_id FROM events
+     WHERE status = 'processing' AND (claimed_at IS NULL OR claimed_at < ?) ORDER BY received_at LIMIT ?`,
+  )
+    .bind(olderThan, limit)
+    .all<{ hevy_user_id: string; workout_id: string }>();
+  return res.results;
+}
+
+/**
+ * Puts a stale processing event back to pending (counts as an attempt; failed at the cap).
+ * Conditional, so only one reclaimer wins; true if this call moved it to pending.
+ */
+export async function reclaimEvent(env: Env, userId: string, workoutId: string, olderThan: number): Promise<boolean> {
+  const res = await env.DB.prepare(
+    `UPDATE events SET attempts = attempts + 1,
+       status = CASE WHEN attempts + 1 >= ? THEN 'failed' ELSE 'pending' END
+     WHERE hevy_user_id = ? AND workout_id = ? AND status = 'processing' AND (claimed_at IS NULL OR claimed_at < ?)`,
+  )
+    .bind(MAX_EVENT_ATTEMPTS, userId, workoutId, olderThan)
+    .run();
+  if (res.meta.changes !== 1) return false;
+  const row = await env.DB.prepare("SELECT status FROM events WHERE hevy_user_id = ? AND workout_id = ?")
+    .bind(userId, workoutId)
+    .first<{ status: string }>();
+  return row?.status === "pending";
 }
 
 export async function pendingEvents(env: Env, limit: number): Promise<{ hevy_user_id: string; workout_id: string }[]> {
@@ -145,17 +181,40 @@ export function upsertProgressStateStmt(env: Env, userId: string, routineId: str
 
 export function insertChangeStmt(
   env: Env,
-  c: { id: string; userId: string; routineId: string; workoutId: string; createdAt: number; itemsJson: string },
+  c: { id: string; userId: string; routineId: string; workoutId: string; createdAt: number; itemsJson: string; appliedAt: number | null },
 ): D1PreparedStatement {
   return env.DB.prepare(
-    "INSERT INTO changes (id, hevy_user_id, routine_id, workout_id, created_at, items_json, undone_at) VALUES (?, ?, ?, ?, ?, ?, NULL)",
-  ).bind(c.id, c.userId, c.routineId, c.workoutId, c.createdAt, c.itemsJson);
+    `INSERT INTO changes (id, hevy_user_id, routine_id, workout_id, created_at, items_json, undone_at, applied_at)
+     VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`,
+  ).bind(c.id, c.userId, c.routineId, c.workoutId, c.createdAt, c.itemsJson, c.appliedAt);
 }
 
-export function setLastWorkoutStartStmt(env: Env, userId: string, routineId: string, start: string): D1PreparedStatement {
-  return env.DB.prepare("UPDATE managed_routines SET last_workout_start = ? WHERE hevy_user_id = ? AND routine_id = ?").bind(
-    start,
-    userId,
-    routineId,
-  );
+export type ChangeRow = { id: string; routine_id: string; workout_id: string; items_json: string; applied_at: number | null };
+
+/** The change card of a workout, if one was written (possibly before its PUT was confirmed). */
+export async function getChangeForWorkout(env: Env, userId: string, workoutId: string): Promise<ChangeRow | null> {
+  return env.DB.prepare(
+    `SELECT id, routine_id, workout_id, items_json, applied_at FROM changes
+     WHERE hevy_user_id = ? AND workout_id = ? ORDER BY created_at DESC LIMIT 1`,
+  )
+    .bind(userId, workoutId)
+    .first<ChangeRow>();
+}
+
+export function markChangeAppliedStmt(env: Env, id: string, at: number): D1PreparedStatement {
+  return env.DB.prepare("UPDATE changes SET applied_at = ? WHERE id = ?").bind(at, id);
+}
+
+/**
+ * Atomically moves last_workout_start forward to `start` unless a newer workout already
+ * holds it. `<=` keeps retries of the same workout working. False = this workout is stale.
+ */
+export async function advanceLastWorkoutStart(env: Env, userId: string, routineId: string, start: string): Promise<boolean> {
+  const res = await env.DB.prepare(
+    `UPDATE managed_routines SET last_workout_start = ?
+     WHERE hevy_user_id = ? AND routine_id = ? AND (last_workout_start IS NULL OR last_workout_start <= ?)`,
+  )
+    .bind(start, userId, routineId, start)
+    .run();
+  return res.meta.changes === 1;
 }

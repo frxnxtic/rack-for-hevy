@@ -31,7 +31,7 @@ export async function seedWorld(opts: { stackKg?: number[]; enabled?: boolean; l
     ),
   ]);
   if (opts.event !== false) {
-    await env.DB.prepare("INSERT INTO events VALUES ('w-pull-1', ?, 'pending', 0, ?)").bind(USER, Date.now()).run();
+    await env.DB.prepare("INSERT INTO events (workout_id, hevy_user_id, status, attempts, received_at) VALUES ('w-pull-1', ?, 'pending', 0, ?)").bind(USER, Date.now()).run();
   }
 }
 

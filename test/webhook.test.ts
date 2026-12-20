@@ -104,4 +104,36 @@ describe("POST /hevy-webhook", () => {
     expect((await events()).results).toEqual([{ status: "done", attempts: 1 }]);
     expect(puts(h.calls)).toHaveLength(1);
   });
+
+  it("the cron reclaims an event stuck in processing for over 10 minutes", async () => {
+    await seedWorld({ event: false });
+    await env.DB.prepare(
+      "INSERT INTO events (workout_id, hevy_user_id, status, attempts, received_at, claimed_at) VALUES ('w-pull-1', ?, 'processing', 0, ?, ?)",
+    )
+      .bind(USER, Date.now() - 20 * 60_000, Date.now() - 11 * 60_000)
+      .run();
+    const h = fakeHevy(workout(), routine());
+    restore = h.restore;
+    const cronCtx = createExecutionContext();
+    await worker.scheduled!(createScheduledController({ cron: "*/5 * * * *" }), env, cronCtx);
+    await waitOnExecutionContext(cronCtx);
+    expect((await events()).results).toEqual([{ status: "done", attempts: 1 }]);
+    expect(puts(h.calls)).toHaveLength(1);
+  });
+
+  it("the cron leaves a fresh processing claim alone", async () => {
+    await seedWorld({ event: false });
+    await env.DB.prepare(
+      "INSERT INTO events (workout_id, hevy_user_id, status, attempts, received_at, claimed_at) VALUES ('w-pull-1', ?, 'processing', 0, ?, ?)",
+    )
+      .bind(USER, Date.now(), Date.now() - 60_000)
+      .run();
+    const h = fakeHevy(workout(), routine());
+    restore = h.restore;
+    const cronCtx = createExecutionContext();
+    await worker.scheduled!(createScheduledController({ cron: "*/5 * * * *" }), env, cronCtx);
+    await waitOnExecutionContext(cronCtx);
+    expect((await events()).results).toEqual([{ status: "processing", attempts: 0 }]);
+    expect(h.calls).toHaveLength(0);
+  });
 });

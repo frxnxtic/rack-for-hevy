@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import type { Env } from "./env";
 import { oauth } from "./auth/oauth";
 import { verifyHevySignature } from "./auth/crypto";
-import { getUser, insertEvent, pendingEvents } from "./db/repo";
+import { getUser, insertEvent, pendingEvents, reclaimEvent, staleProcessingEvents } from "./db/repo";
 import { processWorkout } from "./jobs/processWorkout";
 
 const app = new Hono<{ Bindings: Env }>();
@@ -37,8 +37,14 @@ app.post("/hevy-webhook", async (c) => {
 
 const CRON_BATCH = 20;
 
-/** Every 5 minutes: retry events left pending by transient failures. */
+const STALE_CLAIM_MS = 10 * 60_000;
+
+/** Every 5 minutes: reclaim events stuck in processing, then retry pending ones. */
 async function drainPending(env: Env): Promise<void> {
+  const cutoff = Date.now() - STALE_CLAIM_MS;
+  for (const e of await staleProcessingEvents(env, cutoff, CRON_BATCH)) {
+    await reclaimEvent(env, e.hevy_user_id, e.workout_id, cutoff).catch(() => false);
+  }
   for (const e of await pendingEvents(env, CRON_BATCH)) {
     await processWorkout(env, e.hevy_user_id, e.workout_id).catch(() => undefined);
   }

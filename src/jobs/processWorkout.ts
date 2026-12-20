@@ -7,32 +7,58 @@ import { applyChanges, performedFor, planFromRoutineExercise, RACK_PREFIX, type 
 import { progress, type ProgressState } from "../core/progression";
 import { explain } from "../core/explain";
 import {
+  advanceLastWorkoutStart,
   claimEvent,
   finishEvent,
+  finishEventStmt,
+  getChangeForWorkout,
   getEquipmentByTemplate,
   getManagedRoutine,
   getProgressStates,
   getUser,
   insertChangeStmt,
+  markChangeAppliedStmt,
   retryEvent,
-  setLastWorkoutStartStmt,
   upsertProgressStateStmt,
+  type ChangeRow,
+  type ProgressStateRow,
 } from "../db/repo";
 
 export type ProcessResult = "applied" | "unchanged" | "skipped" | "duplicate";
 
+/** A D1 failure: always transient, the event goes back to the queue. */
+class DbError extends Error {
+  constructor() {
+    super("D1 operation failed");
+    this.name = "DbError";
+  }
+}
+
+/** Wraps a D1 call so its failure is classified as transient. */
+async function db<T>(p: Promise<T>): Promise<T> {
+  try {
+    return await p;
+  } catch {
+    throw new DbError();
+  }
+}
+
 /**
  * Handles one webhook event (spec «Обработка тренировки», steps 1–7). The event row must
  * exist; it is claimed atomically, so concurrent or repeated deliveries process it once.
+ * A change card is written before the PUT (applied_at NULL) and confirmed after it, so a
+ * retry after an ambiguous PUT (timeout, 5xx) resumes from the card instead of recomputing.
  */
 export async function processWorkout(env: Env, userId: string, workoutId: string): Promise<ProcessResult> {
   if (!(await claimEvent(env, userId, workoutId))) return "duplicate";
   try {
     const client = new HevyClient(env, userId);
-    const workout = await client.getWorkout(workoutId);
+    const pendingCard = await db(getChangeForWorkout(env, userId, workoutId));
+    if (pendingCard) return await resume(env, userId, workoutId, pendingCard, client);
 
+    const workout = await client.getWorkout(workoutId);
     if (!workout.routine_id) return await skip(env, userId, workoutId);
-    const managed = await getManagedRoutine(env, userId, workout.routine_id);
+    const managed = await db(getManagedRoutine(env, userId, workout.routine_id));
     if (!managed || !managed.enabled) return await skip(env, userId, workoutId);
     // A late-logged older workout must not rewrite a routine that newer sessions already moved.
     if (managed.last_workout_start && Date.parse(workout.start_time) < Date.parse(managed.last_workout_start)) {
@@ -41,11 +67,20 @@ export async function processWorkout(env: Env, userId: string, workoutId: string
 
     // Always plan from the current routine: manual edits since the workout win over old snapshots.
     const routine = await client.getRoutine(workout.routine_id);
-    const changes = await applyForRoutine(env, userId, routine, workout, "webhook", client);
-    await finishEvent(env, userId, workoutId, "done");
-    return changes.some(isMaterial) ? "applied" : "unchanged";
+    const r = await applyCore(env, userId, routine, workout, client, [finishEventStmt(env, userId, workoutId, "done")]);
+    if (r.stale) return await skip(env, userId, workoutId);
+    if (r.changes.length === 0) await db(finishEvent(env, userId, workoutId, "done"));
+    return r.changes.some(isMaterial) ? "applied" : "unchanged";
   } catch (e) {
-    if (e instanceof RevokedError) return "skipped"; // the user's rows are already gone
+    await settleFailure(env, userId, workoutId, e);
+    return "skipped";
+  }
+}
+
+/** Ruling J, applied to a failed attempt. Never throws. */
+async function settleFailure(env: Env, userId: string, workoutId: string, e: unknown): Promise<void> {
+  if (e instanceof RevokedError) return; // the user's rows are already gone
+  try {
     if (isTransient(e)) {
       await retryEvent(env, userId, workoutId);
     } else {
@@ -53,18 +88,20 @@ export async function processWorkout(env: Env, userId: string, workoutId: string
       console.error(`processWorkout failed: ${e instanceof Error ? e.name : typeof e}`);
       await finishEvent(env, userId, workoutId, "failed");
     }
-    return "skipped";
+  } catch (inner) {
+    // The event stays in processing; the cron reclaims it after the stale timeout.
+    console.error(`processWorkout could not settle the event: ${inner instanceof Error ? inner.name : typeof inner}`);
   }
 }
 
 async function skip(env: Env, userId: string, workoutId: string): Promise<"skipped"> {
-  await finishEvent(env, userId, workoutId, "skipped");
+  await db(finishEvent(env, userId, workoutId, "skipped"));
   return "skipped";
 }
 
-/** Ruling J: transient failures go back to the queue. */
+/** Ruling J (+ D1 failures): transient failures go back to the queue. */
 function isTransient(e: unknown): boolean {
-  if (e instanceof RateLimitedError || e instanceof RefreshUnavailableError) return true;
+  if (e instanceof RateLimitedError || e instanceof RefreshUnavailableError || e instanceof DbError) return true;
   if (e instanceof HevyApiError) return e.status >= 500;
   const name = (e as { name?: unknown } | null)?.name;
   if (name === "TimeoutError" || name === "AbortError") return true;
@@ -96,30 +133,88 @@ function parseSpec(json: string | undefined): EquipmentSpec | null {
   }
 }
 
+const NO_EQUIPMENT: EquipmentSpec = { kind: { type: "fixed", weights: [] } };
+
+/** Does the routine exercise at `c.position` show the given side of the change? */
+function shows(routine: HevyRoutine, c: ExerciseChange, side: "before" | "after"): boolean {
+  const ex = routine.exercises[c.position];
+  if (!ex || ex.exercise_template_id !== c.templateId) return false;
+  const plan = planFromRoutineExercise(ex, null, NO_EQUIPMENT);
+  if (!plan) return false;
+  const want = c[side];
+  const range = plan.sets[0].range;
+  return (
+    plan.workingWeight === want.weightGrams &&
+    range.lower === want.range.lower &&
+    range.upper === want.range.upper &&
+    currentRackNote(ex) === want.rackNote
+  );
+}
+
 /**
- * Steps 4–7: computes the rule for every managed exercise of `routine` against `workout`,
- * PUTs the routine once if anything visible changed, then stores progression state, the
- * feed card and `last_workout_start`. Also used by Turn on (Task 9), which must create the
- * managed_routines row first. Exercises without an equipment mapping are not managed.
+ * Retry of a workout whose card exists but whose PUT was never confirmed. Never recomputes:
+ * the routine shows `after` → the PUT landed; shows `before` → PUT again; anything else →
+ * someone edited it in between, so give up (card stays unconfirmed).
  */
-export async function applyForRoutine(
+async function resume(env: Env, userId: string, workoutId: string, card: ChangeRow, client: HevyClient): Promise<ProcessResult> {
+  const done = finishEventStmt(env, userId, workoutId, "done");
+  if (card.applied_at !== null) {
+    await db(done.run());
+    return "duplicate";
+  }
+  const changes = JSON.parse(card.items_json) as ExerciseChange[];
+  const material = changes.filter(isMaterial);
+  const routine = await client.getRoutine(card.routine_id);
+  if (!material.every((c) => shows(routine, c, "after"))) {
+    if (!material.every((c) => shows(routine, c, "before"))) {
+      await db(finishEvent(env, userId, workoutId, "failed"));
+      return "skipped";
+    }
+    await client.putRoutine(routine.id, applyChanges(routine, material));
+  }
+  const states = await db(getProgressStates(env, userId, card.routine_id));
+  await db(
+    env.DB.batch([
+      ...stateStmts(env, userId, card.routine_id, changes, states),
+      markChangeAppliedStmt(env, card.id, Date.now()),
+      done,
+    ]),
+  );
+  return "applied";
+}
+
+function stateStmts(
   env: Env,
   userId: string,
-  routine: HevyRoutine,
-  workout: HevyWorkout,
-  source: "webhook" | "turnOn",
-  client: HevyClient = new HevyClient(env, userId),
-): Promise<ExerciseChange[]> {
-  void source; // Same logic for both paths; kept for callers and future logging.
-  const user = await getUser(env, userId);
+  routineId: string,
+  changes: ExerciseChange[],
+  states: Map<number, ProgressStateRow>,
+): D1PreparedStatement[] {
+  return changes.map((c) => {
+    const s = states.get(c.position);
+    const keep = s && s.exercise_template_id === c.templateId;
+    return upsertProgressStateStmt(env, userId, routineId, {
+      position: c.position,
+      exercise_template_id: c.templateId,
+      base_lower: keep ? s.base_lower : c.before.range.lower,
+      base_upper: keep ? s.base_upper : c.before.range.upper,
+      miss_streak: c.stateAfter.missStreak,
+      range_extended: c.stateAfter.rangeExtended ? 1 : 0,
+    });
+  });
+}
+
+/** Rule per managed exercise of `routine` against `workout`; no I/O besides D1 reads. */
+async function computeChanges(env: Env, userId: string, routine: HevyRoutine, workout: HevyWorkout) {
+  const user = await db(getUser(env, userId));
   const unit = user?.weight_unit === "lbs" ? "lbs" : "kg";
-  const equipment = await getEquipmentByTemplate(env, userId);
-  const states = await getProgressStates(env, userId, routine.id);
+  const equipment = await db(getEquipmentByTemplate(env, userId));
+  const states = await db(getProgressStates(env, userId, routine.id));
 
   const changes: ExerciseChange[] = [];
   routine.exercises.forEach((ex, position) => {
     const spec = parseSpec(equipment.get(ex.exercise_template_id));
-    if (!spec) return;
+    if (!spec) return; // no equipment mapping: not managed
     // State of a different exercise at this position (routine was edited) does not carry over.
     const row = states.get(position);
     const stored = row && row.exercise_template_id === ex.exercise_template_id ? row : undefined;
@@ -148,40 +243,64 @@ export async function applyForRoutine(
     if (result.reason.kind !== "none") change.after.rackNote = explain(change, unit) || null;
     changes.push(change);
   });
+  return { changes, states };
+}
+
+/**
+ * Steps 4–7. Order: compute → claim `last_workout_start` (stale → stop) → write the card
+ * unconfirmed → one PUT if anything visible changed → one batch: state, card confirmed,
+ * `extra` (the event's done). Without a material change the card is written confirmed in
+ * that same batch and no PUT happens.
+ */
+async function applyCore(
+  env: Env,
+  userId: string,
+  routine: HevyRoutine,
+  workout: HevyWorkout,
+  client: HevyClient,
+  extra: D1PreparedStatement[],
+): Promise<{ changes: ExerciseChange[]; stale: boolean }> {
+  const { changes, states } = await computeChanges(env, userId, routine, workout);
+  // Serialises workouts of one routine: a newer workout already processed wins.
+  if (!(await db(advanceLastWorkoutStart(env, userId, routine.id, workout.start_time)))) {
+    return { changes: [], stale: true };
+  }
+  if (changes.length === 0) return { changes, stale: false };
 
   const material = changes.filter(isMaterial);
-  if (material.length > 0) await client.putRoutine(routine.id, applyChanges(routine, material));
+  const card = {
+    id: crypto.randomUUID(),
+    userId,
+    routineId: routine.id,
+    workoutId: workout.id,
+    createdAt: Date.now(),
+    itemsJson: JSON.stringify(changes),
+  };
+  const stmts = stateStmts(env, userId, routine.id, changes, states);
+  if (material.length === 0) {
+    await db(env.DB.batch([...stmts, insertChangeStmt(env, { ...card, appliedAt: Date.now() }), ...extra]));
+    return { changes, stale: false };
+  }
+  // Snapshot before the PUT (spec step 6): a retry resumes from it instead of recomputing.
+  await db(insertChangeStmt(env, { ...card, appliedAt: null }).run());
+  await client.putRoutine(routine.id, applyChanges(routine, material));
+  await db(env.DB.batch([...stmts, markChangeAppliedStmt(env, card.id, Date.now()), ...extra]));
+  return { changes, stale: false };
+}
 
-  // State is written only after a successful PUT, so a transient PUT failure retries cleanly.
-  const stmts: D1PreparedStatement[] = changes.map((c) => {
-    const s = states.get(c.position);
-    const keep = s && s.exercise_template_id === c.templateId;
-    return upsertProgressStateStmt(env, userId, routine.id, {
-      position: c.position,
-      exercise_template_id: c.templateId,
-      base_lower: keep ? s.base_lower : c.before.range.lower,
-      base_upper: keep ? s.base_upper : c.before.range.upper,
-      miss_streak: c.stateAfter.missStreak,
-      range_extended: c.stateAfter.rangeExtended ? 1 : 0,
-    });
-  });
-  if (changes.length > 0) {
-    stmts.push(
-      insertChangeStmt(env, {
-        id: crypto.randomUUID(),
-        userId,
-        routineId: routine.id,
-        workoutId: workout.id,
-        createdAt: Date.now(),
-        itemsJson: JSON.stringify(changes),
-      }),
-    );
-  }
-  const managed = await getManagedRoutine(env, userId, routine.id);
-  const last = managed?.last_workout_start;
-  if (!last || Date.parse(workout.start_time) >= Date.parse(last)) {
-    stmts.push(setLastWorkoutStartStmt(env, userId, routine.id, workout.start_time));
-  }
-  if (stmts.length > 0) await env.DB.batch(stmts);
-  return changes;
+/**
+ * Shared path of the webhook and Turn on (Task 9): computes and writes the changes of
+ * `workout` into `routine`. Turn on must create the managed_routines row first, otherwise
+ * the workout counts as stale and nothing is written ([] is returned).
+ */
+export async function applyForRoutine(
+  env: Env,
+  userId: string,
+  routine: HevyRoutine,
+  workout: HevyWorkout,
+  source: "webhook" | "turnOn",
+  client: HevyClient = new HevyClient(env, userId),
+): Promise<ExerciseChange[]> {
+  void source; // Same logic for both paths.
+  return (await applyCore(env, userId, routine, workout, client, [])).changes;
 }
