@@ -218,3 +218,40 @@ export async function advanceLastWorkoutStart(env: Env, userId: string, routineI
     .run();
   return res.meta.changes === 1;
 }
+
+// ---- Sessions and undo ----
+
+/** The user a live session cookie belongs to, or null (unknown or expired). */
+export async function getSessionUser(env: Env, sessionId: string): Promise<string | null> {
+  const row = await env.DB.prepare("SELECT hevy_user_id FROM sessions WHERE id = ? AND expires_at > ?")
+    .bind(sessionId, Date.now())
+    .first<{ hevy_user_id: string }>();
+  return row?.hevy_user_id ?? null;
+}
+
+export type ChangeCardRow = ChangeRow & { created_at: number; undone_at: number | null };
+
+export async function getChangeById(env: Env, userId: string, id: string): Promise<ChangeCardRow | null> {
+  return env.DB.prepare(
+    `SELECT id, routine_id, workout_id, items_json, applied_at, created_at, undone_at FROM changes
+     WHERE hevy_user_id = ? AND id = ?`,
+  )
+    .bind(userId, id)
+    .first<ChangeCardRow>();
+}
+
+/** Applied, not undone cards of the routine created after `createdAt`. */
+export async function laterLiveChanges(env: Env, userId: string, routineId: string, createdAt: number): Promise<{ items_json: string }[]> {
+  const res = await env.DB.prepare(
+    `SELECT items_json FROM changes
+     WHERE hevy_user_id = ? AND routine_id = ? AND created_at > ? AND applied_at IS NOT NULL AND undone_at IS NULL`,
+  )
+    .bind(userId, routineId, createdAt)
+    .all<{ items_json: string }>();
+  return res.results;
+}
+
+/** Marks a card undone; only the first caller wins (undone_at IS NULL guard). */
+export function markChangeUndoneStmt(env: Env, id: string, at: number): D1PreparedStatement {
+  return env.DB.prepare("UPDATE changes SET undone_at = ? WHERE id = ? AND undone_at IS NULL").bind(at, id);
+}

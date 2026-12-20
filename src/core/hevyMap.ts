@@ -8,7 +8,7 @@ import type {
 } from "../hevy/types";
 import type { EquipmentSpec } from "./equipment";
 import { DEFAULT_RULE, type ExercisePlan, type PerformedSet, type ProgressState, type Reason, type RepRange, type SetTarget } from "./progression";
-import { gramsToKg, kgToGrams, type Grams } from "./weight";
+import { gramsToKg, kgToGrams, sameWeight, type Grams } from "./weight";
 
 export const RACK_PREFIX = "Rack · ";
 
@@ -113,7 +113,7 @@ export function mergeNotes(existing: HevyExerciseNote[], rackNote: string | null
 function putSet(s: HevyRoutineSet, change: ExerciseChange | undefined) {
   // Rewrite only working sets that sat on the old weight / old range; others stay as they were.
   const working = change !== undefined && isWorking(s.type);
-  const newWeight = working && s.weight_kg !== null && kgToGrams(s.weight_kg) === change.before.weightGrams;
+  const newWeight = working && s.weight_kg !== null && sameWeight(kgToGrams(s.weight_kg), change.before.weightGrams);
   const newRange =
     working &&
     s.rep_range?.start === change.before.range.lower &&

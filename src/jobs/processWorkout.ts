@@ -1,9 +1,10 @@
 import type { Env } from "../env";
-import type { HevyRoutine, HevyRoutineExercise, HevyWorkout } from "../hevy/types";
+import type { HevyRoutine, HevyWorkout } from "../hevy/types";
 import { HevyApiError, HevyClient, RateLimitedError } from "../hevy/client";
 import { RefreshUnavailableError, RevokedError } from "../auth/tokens";
 import type { EquipmentSpec } from "../core/equipment";
-import { applyChanges, performedFor, planFromRoutineExercise, RACK_PREFIX, type ExerciseChange } from "../core/hevyMap";
+import { applyChanges, performedFor, planFromRoutineExercise, type ExerciseChange } from "../core/hevyMap";
+import { currentRackNote, routineShows } from "../core/routineMatch";
 import { progress, type ProgressState } from "../core/progression";
 import { explain } from "../core/explain";
 import {
@@ -100,7 +101,7 @@ async function skip(env: Env, userId: string, workoutId: string): Promise<"skipp
 }
 
 /** Ruling J (+ D1 failures): transient failures go back to the queue. */
-function isTransient(e: unknown): boolean {
+export function isTransient(e: unknown): boolean {
   if (e instanceof RateLimitedError || e instanceof RefreshUnavailableError || e instanceof DbError) return true;
   if (e instanceof HevyApiError) return e.status >= 500;
   const name = (e as { name?: unknown } | null)?.name;
@@ -118,11 +119,6 @@ export function isMaterial(c: ExerciseChange): boolean {
   );
 }
 
-function currentRackNote(ex: HevyRoutineExercise): string | null {
-  const notes = ex.pinned_notes ? ex.pinned_notes.map((n) => n.content) : ex.notes ? [ex.notes] : [];
-  return notes.find((n) => n.startsWith(RACK_PREFIX)) ?? null;
-}
-
 function parseSpec(json: string | undefined): EquipmentSpec | null {
   if (!json) return null;
   try {
@@ -131,24 +127,6 @@ function parseSpec(json: string | undefined): EquipmentSpec | null {
   } catch {
     return null;
   }
-}
-
-const NO_EQUIPMENT: EquipmentSpec = { kind: { type: "fixed", weights: [] } };
-
-/** Does the routine exercise at `c.position` show the given side of the change? */
-function shows(routine: HevyRoutine, c: ExerciseChange, side: "before" | "after"): boolean {
-  const ex = routine.exercises[c.position];
-  if (!ex || ex.exercise_template_id !== c.templateId) return false;
-  const plan = planFromRoutineExercise(ex, null, NO_EQUIPMENT);
-  if (!plan) return false;
-  const want = c[side];
-  const range = plan.sets[0].range;
-  return (
-    plan.workingWeight === want.weightGrams &&
-    range.lower === want.range.lower &&
-    range.upper === want.range.upper &&
-    currentRackNote(ex) === want.rackNote
-  );
 }
 
 /**
@@ -165,8 +143,8 @@ async function resume(env: Env, userId: string, workoutId: string, card: ChangeR
   const changes = JSON.parse(card.items_json) as ExerciseChange[];
   const material = changes.filter(isMaterial);
   const routine = await client.getRoutine(card.routine_id);
-  if (!material.every((c) => shows(routine, c, "after"))) {
-    if (!material.every((c) => shows(routine, c, "before"))) {
+  if (!material.every((c) => routineShows(routine, c, "after"))) {
+    if (!material.every((c) => routineShows(routine, c, "before"))) {
       await db(finishEvent(env, userId, workoutId, "failed"));
       return "skipped";
     }
@@ -183,7 +161,7 @@ async function resume(env: Env, userId: string, workoutId: string, card: ChangeR
   return "applied";
 }
 
-function stateStmts(
+export function stateStmts(
   env: Env,
   userId: string,
   routineId: string,

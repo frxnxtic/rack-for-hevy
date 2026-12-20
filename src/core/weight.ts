@@ -19,6 +19,9 @@ function checked(v: number, perUnit: number): Grams | null {
 /** Never throws: NaN/Infinity -> 0, negatives -> 0, anything above 10,000 kg -> 10,000 kg. */
 export const kgToGrams = (kg: number): Grams => clamped(kg, 1000);
 export const lbToGrams = (lb: number): Grams => clamped(lb, GRAMS_PER_LB);
+/** Hevy stores kg as a float; a lb user's weight can drift by a gram on the round trip. */
+export const WEIGHT_TOLERANCE_G = 1;
+export const sameWeight = (a: Grams, b: Grams): boolean => Math.abs(a - b) <= WEIGHT_TOLERANCE_G;
 export const gramsToKg = (g: Grams): number => g / 1000;
 
 /** null for NaN, infinities, negatives and >= 10,000 kg. */
